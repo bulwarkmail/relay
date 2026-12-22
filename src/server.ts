@@ -7,8 +7,8 @@ import { getApnsConfig, sendApnsPush } from './apns.js';
 import { getVapidPublicKey, sendWebPush } from './webpush.js';
 import { sendUnifiedPush } from './unifiedpush.js';
 import { isForwardableBody, subOf, toForwardPayload } from './payload.js';
-import { deliveryOptions, forwardPolicy, type DeliveryOptions } from './forward-policy.js';
-import { clientKey, takeRegistration } from './client-limit.js';
+import { apnsCollapseId, deliveryOptions, forwardPolicy, type DeliveryOptions } from './forward-policy.js';
+import { clientKey, senderAddress, takeRegistration } from './client-limit.js';
 import {
   classifyForward,
   failureReason,
@@ -642,10 +642,12 @@ async function handleJmap(
     }
     let result: SendResult;
     try {
+      const payload = toForwardPayload(body, record.accountLabel, subOf(id));
       result = await dispatch(
         record,
-        toForwardPayload(body, record.accountLabel, subOf(id)),
+        payload,
         deliveryOptions(id, body, req.headers.urgency),
+        apnsCollapseId(body, payload, senderAddress(req)),
       );
     } catch (error) {
       // FCM token minting and sending throw on network errors. Count and log
@@ -725,6 +727,7 @@ async function dispatch(
   record: SubscriptionRecord,
   payload: ForwardPayload,
   delivery: DeliveryOptions,
+  collapseId: string | undefined,
 ): Promise<SendResult> {
   if (record.kind === 'fcm') {
     const timer = fcmDurationSeconds.startTimer();
@@ -734,7 +737,7 @@ async function dispatch(
   }
   if (record.kind === 'apns') {
     const timer = apnsDurationSeconds.startTimer();
-    const result = await sendApnsPush(record, payload);
+    const result = await sendApnsPush(record, payload, collapseId);
     timer();
     return result;
   }

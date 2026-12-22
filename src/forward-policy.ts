@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { TokenBuckets } from './client-limit.js';
 import { pushServiceHost, type SendResult } from './forward-result.js';
-import type { EmailPush, StateChange, SubscriptionRecord } from './types.js';
+import type { EmailPush, ForwardPayload, StateChange, SubscriptionRecord } from './types.js';
 
 // How the relay treats the push services. Stalwart sends one push per second per
 // subscription while mail keeps coming (its default throttle), and the relay used
@@ -20,6 +20,38 @@ export interface DeliveryOptions {
 }
 
 const URGENCIES: readonly string[] = ['very-low', 'low', 'normal', 'high'];
+
+// New on every start and never stored: Apple sees the ids made with it, and
+// must not be able to work the mail server's address out of them.
+const collapseKey = crypto.randomBytes(32);
+
+/**
+ * The `apns-collapse-id` of an EmailPush, or undefined for none. A phone that
+ * is registered twice for one login (an earlier install left its subscription
+ * on the mail server) gets every push twice; with the same id, Apple shows one
+ * notification for both.
+ *
+ * Two pushes share it only when all of this is the same: the sign-in name, the
+ * account, the messages, the account's state after them, and the address of the
+ * mail server that sent them. Account and message ids alone don't do: servers
+ * number both from the start, so one sign-in name on two servers can have them
+ * in common. A push that lacks one of these stands for itself. Apple keeps ids
+ * apart by device.
+ */
+export function apnsCollapseId(
+  body: StateChange | EmailPush,
+  payload: ForwardPayload,
+  sender: string | null,
+): string | undefined {
+  if (body['@type'] !== 'EmailPush' || !sender) return undefined;
+  const { accountLabel, accountId, emailIds } = payload;
+  const state = payload.changed[accountId]?.EmailDelivery;
+  if (!accountLabel || !accountId || !state || emailIds.length === 0) return undefined;
+  return crypto
+    .createHmac('sha256', collapseKey)
+    .update(JSON.stringify([sender, accountLabel, accountId, state, [...emailIds].sort()]))
+    .digest('base64url');
+}
 
 export function deliveryOptions(
   subscriptionId: string,

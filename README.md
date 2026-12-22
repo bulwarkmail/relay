@@ -147,6 +147,13 @@ Every push carries the same fields, whatever the transport:
 | `changed` | The accounts and states, in the shape of a `StateChange`, for clients that read only that |
 | `sub` | Which registration the push is for: the first 16 bytes of SHA-256 over the `subscriptionId`, base64url (22 characters) |
 
+An `EmailPush` to an iPhone or iPad also has an `apns-collapse-id`, so a phone
+that is registered twice for one login shows one notification for a message. It
+is an HMAC, with a key made at every start, over the mail server's address, the
+label, the account, its state and the message ids. Without a public address for
+the sender (behind a proxy that takes `TRUST_PROXY`), a label or a state there is
+none.
+
 A device with several registrations (two logins, or one browser with two
 accounts on one endpoint) compares `sub` with the same hash of each of its ids.
 The id itself never goes out: the push service reads FCM, APNs and plain

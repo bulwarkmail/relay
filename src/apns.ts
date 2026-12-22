@@ -152,6 +152,7 @@ function sessionFor(origin: string): http2.ClientHttp2Session {
 export async function sendApnsPush(
   record: ApnsSubscriptionRecord,
   payload: ForwardPayload,
+  collapseId?: string,
 ): Promise<SendResult> {
   const config = await getApnsConfig();
   if (!config) {
@@ -171,6 +172,8 @@ export async function sendApnsPush(
       'apns-priority': '10',
       // A day: mail older than that is better found by opening the app.
       'apns-expiration': String(Math.floor(Date.now() / 1000) + 24 * 3600),
+      // Replaces the notification that came with the same id (apnsCollapseId).
+      ...(collapseId ? { 'apns-collapse-id': collapseId } : {}),
       'content-type': 'application/json',
     });
     let status = 0;
