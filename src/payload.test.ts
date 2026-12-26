@@ -100,6 +100,37 @@ describe('payload limits', () => {
     assert.equal(payload.changed.mail.EmailDelivery, 's');
   });
 
+  it('takes no longer for a push that names thousands of accounts', () => {
+    const changed: Record<string, Record<string, string>> = {};
+    for (let i = 0; i < 4000; i++) changed[`a${i.toString(36)}`] = { E: '' };
+    changed.mail = { EmailDelivery: 's' };
+    const started = process.cpuUsage();
+    const payload = toForwardPayload({ '@type': 'StateChange', changed } as never, '', SUB);
+    const spent = process.cpuUsage(started);
+    assert.ok((spent.user + spent.system) / 1000 < 1000, `${(spent.user + spent.system) / 1000} ms of CPU`);
+    assert.equal(payload.changed.mail.EmailDelivery, 's');
+    // Filled up to the limit: one more account of this size would not fit.
+    const bytes = Buffer.byteLength(JSON.stringify(payload));
+    assert.ok(bytes <= 3000 && bytes > 2980, `${bytes} bytes`);
+  });
+
+  it('fits a push however many types one account has, keeping new mail', () => {
+    const types: Record<string, string> = {};
+    for (let i = 0; i < 3000; i++) types[`T${i.toString(2).replaceAll('0', 'a').replaceAll('1', 'b')}`] = 's';
+    types.EmailDelivery = 'new';
+    const payload = toForwardPayload({ '@type': 'StateChange', changed: { a: types } } as never, '', SUB);
+    const bytes = Buffer.byteLength(JSON.stringify(payload));
+    assert.ok(bytes <= 3000 && bytes > 2950, `${bytes} bytes`);
+    assert.equal(payload.changed.a.EmailDelivery, 'new');
+  });
+
+  it('leaves out an account called __proto__', () => {
+    const body = JSON.parse('{"@type":"StateChange","changed":{"__proto__":{"Email":"s"},"a":{"Email":"s"}}}');
+    const payload = toForwardPayload(body, '', SUB);
+    assert.equal(Object.getPrototypeOf(payload.changed), Object.prototype);
+    assert.deepEqual(Object.keys(payload.changed), ['a']);
+  });
+
   it('names the account with new mail when others changed too', () => {
     const payload = toForwardPayload({
       '@type': 'StateChange',

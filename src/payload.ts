@@ -23,7 +23,8 @@ function cleanChanged(changed: unknown): Record<string, Record<string, string>> 
   const out: Record<string, Record<string, string>> = {};
   if (!changed || typeof changed !== 'object') return out;
   for (const [account, types] of Object.entries(changed)) {
-    if (!JMAP_ID.test(account) || !types || typeof types !== 'object') continue;
+    // Written to a plain object, `__proto__` would set its prototype, not a key.
+    if (account === '__proto__' || !JMAP_ID.test(account) || !types || typeof types !== 'object') continue;
     const kept: Record<string, string> = {};
     let leftOut = false;
     for (const [type, state] of Object.entries(types)) {
@@ -38,6 +39,19 @@ function cleanChanged(changed: unknown): Record<string, Record<string, string>> 
 
 const hasNewMail = (types: Record<string, string>) => 'EmailDelivery' in types;
 
+// As many of one account's types as fit, new mail first.
+function fittingTypes(payload: ForwardPayload, [account, types]: [string, Record<string, string>]): Record<string, string> {
+  const ordered = Object.entries(types).sort(([a], [b]) => Number(b === 'EmailDelivery') - Number(a === 'EmailDelivery'));
+  let bytes = Buffer.byteLength(JSON.stringify({ ...payload, changed: { [account]: {} } }));
+  let count = 0;
+  for (const [type, state] of ordered) {
+    bytes += Buffer.byteLength(`${JSON.stringify(type)}:${JSON.stringify(state)}`) + (count > 0 ? 1 : 0);
+    if (bytes > MAX_PAYLOAD_BYTES) break;
+    count++;
+  }
+  return Object.fromEntries(ordered.slice(0, count));
+}
+
 // A push that won't fit is refused whole by the service, which loses the alert.
 // Older ids go first (the worker names the last), then accounts without new mail.
 function fit(payload: ForwardPayload): ForwardPayload {
@@ -48,13 +62,19 @@ function fit(payload: ForwardPayload): ForwardPayload {
   const entries = Object.entries(payload.changed);
   const mail = entries.filter(([, types]) => hasNewMail(types));
   const rest = entries.filter(([, types]) => !hasNewMail(types));
-  const kept = [...mail, ...rest];
-  while (kept.length > 1) {
-    payload.changed = Object.fromEntries(kept);
-    if (!isOversized(payload)) return payload;
-    kept.pop();
+  const ordered = [...mail, ...rest];
+  // What the push takes without any account; each account adds its own text and,
+  // after the first, a comma. Counted once per account, however many a push names.
+  let bytes = Buffer.byteLength(JSON.stringify({ ...payload, changed: {} }));
+  let count = 0;
+  for (const [account, types] of ordered) {
+    bytes += Buffer.byteLength(`${JSON.stringify(account)}:${JSON.stringify(types)}`) + (count > 0 ? 1 : 0);
+    if (count > 0 && bytes > MAX_PAYLOAD_BYTES) break;
+    count++;
   }
-  payload.changed = Object.fromEntries(kept);
+  payload.changed = Object.fromEntries(ordered.slice(0, count));
+  // One account with so many types that it doesn't fit by itself.
+  if (count === 1 && isOversized(payload)) payload.changed = { [ordered[0][0]]: fittingTypes(payload, ordered[0]) };
   return payload;
 }
 
