@@ -146,10 +146,12 @@ export function postToEndpoint(
   timeoutMs: number,
 ): Promise<EndpointAnswer> {
   return new Promise((resolve, reject) => {
+    let answered = false;
     const req = https.request(
       new URL(endpoint),
       { method: 'POST', agent: publicOnlyAgent, headers, signal: AbortSignal.timeout(timeoutMs) },
       (res) => {
+        answered = true;
         const answer = (text: string): EndpointAnswer => ({
           status: res.statusCode ?? 0,
           text,
@@ -172,6 +174,11 @@ export function postToEndpoint(
       },
     );
     req.on('error', reject);
+    // Some exchanges end with neither an answer nor an error, such as a
+    // `101 Switching Protocols` nobody asked for: the connection just closes.
+    req.on('close', () => {
+      if (!answered) reject(new Error('the connection closed without an answer'));
+    });
     req.end(body);
   });
 }

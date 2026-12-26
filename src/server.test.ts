@@ -1028,6 +1028,29 @@ describe('a push service that misbehaves on purpose', () => {
     }
   });
 
+  it('answers the mail server when an endpoint switches protocols instead of answering', async () => {
+    const own = await startRelay({ env: { PUSH_FORWARD_TIMEOUT_MS: '2000' } });
+    try {
+      for (const [pathname, route, fields] of [
+        ['/switch-web', '/api/push/register/web', (url: string) => ({ subscription: { endpoint: url, keys: makeDevice().keys } })],
+        ['/switch-plain', '/api/push/register/unifiedpush', (url: string) => ({ endpoint: url })],
+      ] as const) {
+        service.answer(pathname, { status: 101, headers: { upgrade: 'x', connection: 'Upgrade' } });
+        const id = newId();
+        await postJson(own.base, route, { subscriptionId: id, ...fields(service.url(pathname)) });
+        const res = await fetch(`${own.base}/api/push/jmap/${id}`, {
+          method: 'POST',
+          body: JSON.stringify(emailPush('a', ['e1'])),
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(res.status, 503, pathname);
+        assert.equal(service.to(pathname).length, 1);
+      }
+    } finally {
+      await own.stop();
+    }
+  });
+
   it('does not read a huge answer into memory', async () => {
     const own = await startRelay();
     try {
