@@ -186,4 +186,14 @@ describe('one endpoint written many ways', () => {
     const devices = Array.from({ length: 20 }, (_, i) => `https://push-g.example.org/device-${i}`);
     assert.equal(holdsHost(devices, 'https://push-g.example.org./bystander'), true);
   });
+
+  it('holds a host also when one address got its devices counted first', () => {
+    const now = Date.now();
+    const throttled = { ok: false, status: 429, unregistered: false };
+    const device = (i: number) => at(`https://push-f.example.org/device-${i}`, now - 1000);
+    for (let i = 0; i < 20; i++) forwardPolicy.note(device(i), throttled, '192.0.2.1', now);
+    assert.equal(forwardPolicy.hold(`bystander-${n++}`, device(100), now), null, 'one address held the host');
+    for (let i = 20; i < 30; i++) forwardPolicy.note(device(i), throttled, `198.51.100.${i}`, now);
+    assert.equal(forwardPolicy.hold(`bystander-${n++}`, device(101), now)?.reason, 'push-service-throttle');
+  });
 });

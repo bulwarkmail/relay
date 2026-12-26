@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { TokenBuckets } from './client-limit.js';
+import { senderNetwork, TokenBuckets } from './client-limit.js';
 import { pushServiceHost, type SendResult } from './forward-result.js';
 import type { EmailPush, ForwardPayload, StateChange, SubscriptionRecord } from './types.js';
 
@@ -112,7 +112,8 @@ const PRUNE_INTERVAL_MS = 60_000;
 const ENDPOINT_BURST = 30;
 const ENDPOINT_REFILL_MS = 2000;
 // A host is held for everyone only when the devices it throttled were
-// registered from at least this many client addresses: a service that throttles
+// registered from at least this many client addresses (IPv6 ones by their /48,
+// see senderNetwork): a service that throttles
 // the relay as a whole throttles the devices of many users, and devices
 // registered from one address are held one by one instead. Devices whose address
 // the relay can't tell count as one address together, so where it can't tell
@@ -312,7 +313,9 @@ class ForwardPolicy {
       ? host
       : { devices: new Map<string, string | null>(), windowStart: now, until: host?.until ?? 0 };
     const limit = positiveEnv('PUSH_HOST_THROTTLE_LIMIT', 20);
-    if (current.devices.size < limit) current.devices.set(hostDeviceOf(record), address);
+    const throttledDevice = hostDeviceOf(record);
+    if (current.devices.size < limit) current.devices.set(throttledDevice, address);
+    else if (!current.devices.has(throttledDevice)) makeRoom(current.devices, throttledDevice, address);
     if (current.devices.size >= limit && addressesOf(current.devices) >= Math.min(HOST_HOLD_MIN_ADDRESSES, limit)) {
       current.until = now + Math.min(seconds, MAX_HOST_HOLD_SECONDS) * 1000;
     }
@@ -336,6 +339,23 @@ class ForwardPolicy {
   }
 }
 
+const sender = (address: string | null) => (address === null ? null : senderNetwork(address));
+
+// The devices counted toward a hold are as many as it asks for, and one address
+// must not fill them: a device from an address that isn't among them takes the
+// place of one whose address is there twice.
+function makeRoom(devices: Map<string, string | null>, device: string, address: string | null): void {
+  const seen = new Set<string | null>();
+  let spare: string | undefined;
+  for (const [other, from] of devices) {
+    if (seen.has(sender(from))) spare = other;
+    seen.add(sender(from));
+  }
+  if (spare === undefined || seen.has(sender(address))) return;
+  devices.delete(spare);
+  devices.set(device, address);
+}
+
 // Distinct client addresses behind these devices. Those whose address the relay
 // couldn't tell (behind a proxy it wasn't told about, or registered before the
 // last start) count as one address together: they may all be one caller's.
@@ -344,7 +364,7 @@ function addressesOf(devices: Map<string, string | null>): number {
   let unknown = false;
   for (const address of devices.values()) {
     if (address === null) unknown = true;
-    else known.add(address);
+    else known.add(senderNetwork(address));
   }
   return known.size + (unknown ? 1 : 0);
 }

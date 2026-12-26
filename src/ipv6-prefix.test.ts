@@ -1,6 +1,7 @@
 // Behind TRUST_PROXY an IPv6 client counts by its /56: a provider hands a
 // customer a /56 or a /48, and whoever holds many /64s inside one /56 is one
-// client for the registration budget, the records per address and the host hold.
+// client for the registration budget and the records per address. Toward holding
+// a push host for everyone, a whole /48 is one sender.
 // IPv4 counts by address, and without TRUST_PROXY nothing changes.
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
@@ -47,6 +48,16 @@ describe('an IPv6 client behind TRUST_PROXY', () => {
     }
   });
 
+  it('counts an IPv4 address written as IPv6 by that address, in any notation', async () => {
+    const relay = await startRelay({ env: { TRUST_PROXY: '1', PUSH_REGISTER_BURST: '2', PUSH_REGISTER_REFILL_MS: '600000' } });
+    try {
+      assert.deepEqual(await statuses(relay, ['::ffff:c633:6401', '0:0:0:0:0:ffff:198.51.100.1', '198.51.100.1']), [200, 200, 429]);
+      assert.deepEqual(await statuses(relay, ['::ffff:c633:6402']), [200]);
+    } finally {
+      await relay.stop();
+    }
+  });
+
   it('holds its share of records for its whole /56', async () => {
     const relay = await startRelay({ env: { TRUST_PROXY: '1', PUSH_MAX_SUBSCRIPTIONS_PER_ADDRESS: '2' } });
     try {
@@ -73,12 +84,14 @@ describe('an IPv6 client behind TRUST_PROXY', () => {
   it('counts as one address toward holding a push host for everyone', async () => {
     for (const [name, forwardedFor, status] of [
       ['five /64s of one /56', (i: number) => `2001:db8:3:${(i % 5) + 1}::1`, 200],
-      ['five /56s', (i: number) => `2001:db8:3:${(((i % 5) + 1) * 0x100).toString(16)}::1`, 503],
+      ['five /56s of one /48', (i: number) => `2001:db8:3:${(((i % 5) + 1) * 0x100).toString(16)}::1`, 200],
+      ['five /48s', (i: number) => `2001:db8:${(i % 5) + 10}::1`, 503],
     ] as const) {
       const relay = await startRelay({ env: { TRUST_PROXY: '1' } });
+      const at = name.replace(/\W+/g, '-');
       try {
-        const other = (await register(relay, `/hold-other-${status}`)).id;
-        await throttle(relay, Array.from({ length: 20 }, (_, i) => `/hold-${status}-${i}`), forwardedFor);
+        const other = (await register(relay, `/hold-other-${at}`)).id;
+        await throttle(relay, Array.from({ length: 20 }, (_, i) => `/hold-${at}-${i}`), forwardedFor);
         const push = await postJson(relay.base, `/api/push/jmap/${other}`, emailPush('a', ['e2']));
         assert.equal(push.status, status, `${name}: ${JSON.stringify(push.body)}`);
       } finally {

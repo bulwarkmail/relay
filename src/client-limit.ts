@@ -72,8 +72,11 @@ function parseAddress(raw: string): Address | null {
   const family = net.isIP(value);
   if (family === 4) return { address: value, family: 'ipv4' };
   if (family !== 6) return null;
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(value);
-  if (mapped) return { address: mapped[1], family: 'ipv4' };
+  // An IPv4 address written as IPv6 (::ffff:a.b.c.d), in whatever notation.
+  const groups = ipv6Groups(value);
+  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+    return { address: [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join('.'), family: 'ipv4' };
+  }
   return { address: value, family: 'ipv6' };
 }
 
@@ -86,6 +89,15 @@ function keyOf({ address, family }: Address): string {
   if (family === 'ipv4') return address;
   const groups = ipv6Groups(address);
   return `${[...groups.slice(0, 3), groups[3] & 0xff00].map((group) => group.toString(16)).join(':')}::/56`;
+}
+
+/**
+ * What counts as one sender where one sender must not hold others back (the host
+ * hold, see forward-policy.ts): an address key as clientKey gives it, IPv6
+ * widened to its /48, which is what one customer may be given.
+ */
+export function senderNetwork(key: string): string {
+  return key.endsWith('::/56') ? `${key.split(':').slice(0, 3).join(':')}::/48` : key;
 }
 
 // Every entry of a header that names no address shares this one budget.
