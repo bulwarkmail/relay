@@ -621,8 +621,12 @@ describe('what one registration may put into the store', () => {
   });
 });
 
+// The number of the last change the journal holds.
+const changes = (dataDir: string): number =>
+  JSON.parse(fs.readFileSync(path.join(dataDir, 'subscriptions.journal'), 'utf8').trim().split('\n').at(-1)!).seq;
+
 describe('what a request that changes nothing costs', () => {
-  it('does not write for a verification code it already has, and keeps a new one across a restart', async () => {
+  it('does not write for a verification code, and keeps a new one across a restart', async () => {
     const relay = await startRelay();
     try {
       const id = newId();
@@ -633,7 +637,7 @@ describe('what a request that changes nothing costs', () => {
         assert.equal((await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification('same-code'))).status, 200);
       }
       assert.equal(await settled(relay.dataDir), before, 'the same code again changed files in the data directory');
-      // The control: a code that is new is written, and is there after a restart.
+      // A code that is new is there after a restart.
       assert.equal((await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification('next-code'))).status, 200);
       const again = await relay.restart();
       try {
@@ -646,26 +650,69 @@ describe('what a request that changes nothing costs', () => {
     }
   });
 
-  it('writes a verification code each time it changes and only then, and keeps the last one', async () => {
+  it('writes the first verification code of a registration and no later one', async () => {
     const relay = await startRelay();
     try {
       const id = newId();
       await register(relay, id, '/codes');
-      let stamp = await settled(relay.dataDir);
-      const wrote: boolean[] = [];
-      for (const code of ['code-a', 'code-a', 'code-b', 'code-b', 'code-a']) {
-        assert.equal((await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification(code))).status, 200);
-        const now = await settled(relay.dataDir);
-        wrote.push(now !== stamp);
-        stamp = now;
+      const registered = changes(relay.dataDir);
+      // All at once on a fresh registration: one write.
+      await Promise.all(Array.from({ length: 50 }, (_, i) => postJson(relay.base, `/api/push/jmap/${id}`, pushVerification(`burst-${i}`))));
+      assert.equal(changes(relay.dataDir) - registered, 1);
+      const before = await settled(relay.dataDir);
+      for (let i = 0; i < 50; i++) {
+        assert.equal((await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification(`code-${i}`))).status, 200);
       }
-      assert.deepEqual(wrote, [true, false, true, false, true]);
+      assert.equal(await settled(relay.dataDir), before, 'verification codes changed files in the data directory');
+      // A new registration is owed its first code on disk again.
+      await register(relay, id, '/codes');
+      const again49 = changes(relay.dataDir);
+      for (const code of ['code-48', 'code-49']) await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification(code));
+      assert.equal(changes(relay.dataDir) - again49, 1);
+      // A clean stop takes the last one to disk.
       const again = await relay.restart();
       try {
-        assert.deepEqual((await getJson(again.base, `/api/push/verify/${id}`)).body, { verificationCode: 'code-a' });
+        assert.deepEqual((await getJson(again.base, `/api/push/verify/${id}`)).body, { verificationCode: 'code-49' });
       } finally {
         await again.stop();
       }
+    } finally {
+      await relay.stop();
+    }
+  });
+
+  it('has the first verification code on disk, also when killed before the client picks it up', async () => {
+    const relay = await startRelay();
+    try {
+      const id = newId();
+      await register(relay, id, '/first');
+      await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification('first-code'));
+      await relay.stop('SIGKILL');
+      const again = await startRelay({ dataDir: relay.dataDir });
+      try {
+        assert.deepEqual((await getJson(again.base, `/api/push/verify/${id}`)).body, { verificationCode: 'first-code' });
+      } finally {
+        await again.stop();
+      }
+    } finally {
+      await relay.stop();
+    }
+  });
+
+  it('writes once for requests that come in together', async () => {
+    const relay = await startRelay();
+    try {
+      const ids = [newId(), newId(), newId()];
+      for (const id of ids) {
+        await register(relay, id, '/together');
+        await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification('code'));
+      }
+      let before = changes(relay.dataDir);
+      await Promise.all(Array.from({ length: 150 }, (_, i) => getJson(relay.base, `/api/push/verify/${ids[i % 3]}`)));
+      assert.equal(changes(relay.dataDir) - before, 3, 'polls');
+      before = changes(relay.dataDir);
+      await Promise.all(Array.from({ length: 24 }, (_, i) => postJson(relay.base, `/api/push/jmap/${ids[i % 3]}`, emailPush('a', ['e1']))));
+      assert.equal(changes(relay.dataDir) - before, 3, 'pushes');
     } finally {
       await relay.stop();
     }
@@ -723,12 +770,13 @@ describe('a store that keeps what it answered', () => {
       const fresh = newId();
       assert.equal((await register(relay, fresh, '/lost')).status, 500);
       assert.equal(await known(relay, fresh), false, 'a registration that never reached the disk is served from memory');
-      assert.equal((await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification('second-code'))).status, 500);
-      assert.deepEqual((await getJson(relay.base, `/api/push/verify/${id}`)).body, { verificationCode: 'first-code' });
+      // A code needs no write, so setting a device up goes on.
+      assert.equal((await postJson(relay.base, `/api/push/jmap/${id}`, pushVerification('second-code'))).status, 200);
+      assert.deepEqual((await getJson(relay.base, `/api/push/verify/${id}`)).body, { verificationCode: 'second-code' });
       assert.equal((await getJson(relay.base, `/api/push/register/${id}`, 'DELETE')).status, 500);
       assert.equal(await known(relay, id), true);
       const metrics = await (await fetch(`${relay.base}/metrics`, { headers: { authorization: `Bearer ${METRICS_TOKEN}` } })).text();
-      assert.match(metrics, /^relay_store_write_failures_total 3$/m);
+      assert.match(metrics, /^relay_store_write_failures_total 2$/m);
     } finally {
       await relay.stop();
     }

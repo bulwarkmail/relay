@@ -544,7 +544,9 @@ async function handleVerifyPoll(
   }
   if (record.verificationCode && !record.codeCollectedAt) {
     await subscriptionStore.updateIfCurrent(id, record, (current) => {
+      if (current.codeCollectedAt) return false;
       current.codeCollectedAt = Date.now();
+      return true;
     });
   }
   return sendJson(res, 200, { verificationCode: record.verificationCode ?? null });
@@ -617,12 +619,7 @@ async function handleJmap(
       return sendJson(res, 400, { error: 'Invalid verification code' });
     }
     pushesReceived.inc({ type: 'PushVerification' });
-    // The same code again changes nothing, so nothing is written.
-    if (record.verificationCode !== code) {
-      await subscriptionStore.updateIfCurrent(id, record, (current) => {
-        current.verificationCode = code;
-      });
-    }
+    await subscriptionStore.setVerificationCode(id, record, code);
     return sendJson(res, 200, { ok: true });
   }
 
@@ -690,7 +687,9 @@ async function handleJmap(
     } else if (result.ok && Date.now() - (record.lastPushAt ?? 0) >= LAST_PUSH_RESOLUTION_MS) {
       // Only what really went out: /active and the 90 days go by this.
       await subscriptionStore.updateIfCurrent(id, record, (current) => {
+        if (Date.now() - (current.lastPushAt ?? 0) < LAST_PUSH_RESOLUTION_MS) return false;
         current.lastPushAt = Date.now();
+        return true;
       }).catch(logStoreFailure);
     }
     if (result.retryAfterSeconds !== undefined) {

@@ -31,3 +31,18 @@ describe('the expiry sweep', () => {
     assert.deepEqual(storedRecords(dataDir), {});
   });
 });
+
+describe('a verification code that arrives while the record is being written', () => {
+  it('stays', async () => {
+    const id = 'inflight1';
+    const record = { kind: 'up' as const, endpoint: 'https://push.example.org/y', keys: null, verificationCode: 'first', createdAt: Date.now(), lastPushAt: null };
+    await subscriptionStore.put(id, record);
+    const current = (await subscriptionStore.get(id))!;
+    const writing = subscriptionStore.updateIfCurrent(id, current, (next) => { next.lastPushAt = Date.now(); return true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    await subscriptionStore.setVerificationCode(id, current, 'arrived-meanwhile');
+    await writing;
+    assert.equal(current.verificationCode, 'arrived-meanwhile');
+    assert.ok(current.lastPushAt);
+  });
+});

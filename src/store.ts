@@ -226,6 +226,8 @@ class SubscriptionStore {
   private snapshotNumbered = false;
   private foldRetryAt = 0;
   private closed = false;
+  // Whether memory holds a verification code no write has taken to disk yet.
+  private unsavedCodes = false;
   // What this process wrote into subscriptions.lock, while it holds it, and the
   // timer that refreshes it.
   private lock: string | null = null;
@@ -693,24 +695,55 @@ class SubscriptionStore {
    * a delete can come in while a push is on its way to the service; the caller's
    * copy is out of date then and must not be written back. The record changes in
    * place once the change is on disk, so it stays the current one.
+   *
+   * `change` runs when the write's turn has come and sees what the writes before
+   * it left. It returns false when there is nothing left to do, so that requests
+   * that came in together write once.
    */
   async updateIfCurrent(
     id: string,
     expected: SubscriptionRecord,
-    change: (record: SubscriptionRecord) => void,
+    change: (record: SubscriptionRecord) => boolean,
   ): Promise<void> {
     await this.ensureLoaded();
     await this.serial(async () => {
       if (this.records.get(id) !== expected) return;
       const next = { ...expected };
-      change(next);
+      if (!change(next)) return;
+      const code = expected.verificationCode;
       await this.append(id, next);
       const pushed = next.lastPushAt !== expected.lastPushAt;
       const collected = next.codeCollectedAt !== expected.codeCollectedAt;
+      // A code that came in while this was on its way to disk stays.
+      const newer = expected.verificationCode;
       Object.assign(expected, next);
+      if (newer !== code) expected.verificationCode = newer;
       if (pushed || collected) this.order(id, expected, pushed);
       await this.foldIfDue();
     });
+  }
+
+  /**
+   * Keeps a verification code, if the record is still the one the caller read.
+   * The first one of a registration is written before it is answered, so a
+   * client that registered gets it even from a relay that was killed meanwhile.
+   * Later ones stay in memory, so however many are posted, none of them makes a
+   * registration wait for the disk. Those go there with the record's next
+   * change, the next snapshot or a clean stop.
+   */
+  async setVerificationCode(id: string, expected: SubscriptionRecord, code: string): Promise<void> {
+    await this.ensureLoaded();
+    if (this.closed) throw new Error('the store is closed');
+    if (expected.verificationCode === null) {
+      await this.updateIfCurrent(id, expected, (next) => {
+        if (next.verificationCode !== null) return false;
+        next.verificationCode = code;
+        return true;
+      });
+    }
+    if (this.records.get(id) !== expected || expected.verificationCode === code) return;
+    expected.verificationCode = code;
+    this.unsavedCodes = true;
   }
 
   async isCurrent(id: string, record: SubscriptionRecord): Promise<boolean> {
@@ -759,7 +792,7 @@ class SubscriptionStore {
     if (!this.loaded) return true;
     const folded = await this.serial(async () => {
       this.closed = true;
-      if (this.journalBytes > 0) await this.fold();
+      if (this.journalBytes > 0 || this.unsavedCodes) await this.fold();
       return true;
     }).catch(() => false);
     await this.releaseLock();
@@ -941,6 +974,10 @@ class SubscriptionStore {
     const target = subscriptionsPath();
     const tmp = `${target}.tmp`;
     let bytes = 0;
+    // Cleared before the records are read: a code that comes in during the write
+    // may miss it.
+    const codes = this.unsavedCodes;
+    this.unsavedCodes = false;
     try {
       await mkdir(getPushDir(), { recursive: true, mode: PRIVATE_DIR });
       // On disk before the rename: a power cut must not leave a renamed, empty file.
@@ -983,6 +1020,7 @@ class SubscriptionStore {
         if (error.code !== 'ENOENT') throw error;
       });
     } catch (error) {
+      this.unsavedCodes ||= codes;
       storeWriteFailures.inc();
       logger.error('store: could not write a snapshot', { error: message(error) });
       throw error;

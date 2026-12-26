@@ -270,8 +270,12 @@ relay runs.
 
 The store is a snapshot, `subscriptions.json` in `PUSH_DATA_DIR`, and a journal
 next to it, `subscriptions.journal`, which takes one numbered line per change, on
-disk before the change is answered. A request that changes nothing (the same
-verification code again, a push within a minute of the last) writes nothing. Once
+disk before the change is answered. A request that changes nothing (a push within
+a minute of the last) writes nothing. The first verification code after a
+registration is written like any change, so the client gets it even from a relay
+that was killed in between. Later codes are kept in memory and go to disk with
+the record's next change, the next snapshot or a clean stop: they cost no write,
+so no number of them makes registrations wait. Once
 the journal is larger than the snapshot (and at least 1 MB), and when the relay
 stops, the journal is folded into a new snapshot that records the number of the
 last change it holds. That one is written atomically, with the previous version
