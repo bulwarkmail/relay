@@ -228,11 +228,19 @@ export async function startRelay(options: { env?: Record<string, string>; dataDi
   const base = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 20_000;
   for (;;) {
-    if (hasExited) throw new Error(`relay exited during start: ${output}`);
+    if (hasExited) {
+      // Another test's process took the port between freePort() and the start.
+      if (output.includes('EADDRINUSE')) {
+        removeLockOf(dataDir, child.pid!);
+        return startRelay({ ...options, dataDir });
+      }
+      throw new Error(`relay exited during start: ${output}`);
+    }
     try {
       // The route that touches the store could hide what a first request sees.
       const res = await fetch(options.skipHealthCheck ? `${base}/nothing` : `${base}/api/health`);
-      if (res.ok || options.skipHealthCheck) break;
+      // Only once this relay says so: until then the answer can come from the process that has its port.
+      if ((res.ok || options.skipHealthCheck) && output.includes('relay: listening')) break;
     } catch {
       // Not listening yet.
     }
