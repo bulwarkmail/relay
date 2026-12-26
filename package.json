@@ -1,6 +1,6 @@
 {
   "name": "bulwark-relay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "Push notification relay for Bulwark Webmail. Accepts JMAP StateChange and EmailPush bodies and forwards them as FCM / Web Push pings so self-hosters don't need their own Firebase project.",
