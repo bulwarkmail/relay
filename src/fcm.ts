@@ -131,8 +131,23 @@ async function mintAccessToken(
  * FCM's answer to a token from another Firebase project: 403 with
  * PERMISSION_DENIED "SenderId mismatch" (SENDER_ID_MISMATCH in the details).
  */
-export function isSenderMismatch(status: number, errStatus: string, message: string): boolean {
-  return status === 403 && (errStatus === 'SENDER_ID_MISMATCH' || /sender ?id mismatch/i.test(message));
+export function isSenderMismatch(
+  status: number,
+  errStatus: string,
+  message: string,
+  details?: unknown,
+): boolean {
+  if (status !== 403) return false;
+  if (errStatus === 'SENDER_ID_MISMATCH' || /sender ?id mismatch/i.test(message)) return true;
+  return (
+    Array.isArray(details) &&
+    details.some(
+      (item) =>
+        !!item &&
+        typeof item === 'object' &&
+        (item as { errorCode?: unknown }).errorCode === 'SENDER_ID_MISMATCH',
+    )
+  );
 }
 
 export interface FcmSendResult extends SendResult {
@@ -237,7 +252,7 @@ async function sendWithProject(
 
   const fcmError =
     typeof parsed === 'object' && parsed && 'error' in parsed
-      ? (parsed as { error?: { status?: string; message?: string } }).error
+      ? (parsed as { error?: { status?: string; message?: string; details?: unknown } }).error
       : undefined;
   const errStatus = fcmError?.status ?? '';
   const unregistered =
@@ -248,7 +263,7 @@ async function sendWithProject(
     ok: res.ok,
     status: res.status,
     unregistered,
-    senderMismatch: isSenderMismatch(res.status, errStatus, fcmError?.message ?? ''),
+    senderMismatch: isSenderMismatch(res.status, errStatus, fcmError?.message ?? '', fcmError?.details),
     projectId: account.project_id,
     reason: res.ok
       ? undefined

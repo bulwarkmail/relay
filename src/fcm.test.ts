@@ -96,6 +96,35 @@ describe('sendFcmPush across Firebase projects', () => {
     assert.equal(result.status, 403);
     assert.deepEqual(sends, ['new-project', 'old-project']);
   });
+
+  it('falls back when FCM reports SENDER_ID_MISMATCH only in error details', async () => {
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url === 'https://oauth.test/token') {
+        return new Response(JSON.stringify({ access_token: 't', expires_in: 3600 }), { status: 200 });
+      }
+      const project = decodeURIComponent(url.match(/projects\/([^/]+)\/messages:send/)![1]);
+      sends.push(project);
+      if (project === 'new-project') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 403,
+              status: 'PERMISSION_DENIED',
+              message: 'The authenticated sender ID is different from the sender ID for the registration token.',
+              details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'SENDER_ID_MISMATCH' }],
+            },
+          }),
+          { status: 403 },
+        );
+      }
+      return new Response(JSON.stringify({ name: 'm' }), { status: 200 });
+    }) as typeof fetch;
+
+    const result = await sendFcmPush(record('old-project:2'), payload, high);
+    assert.equal(result.ok, true);
+    assert.deepEqual(sends, ['new-project', 'old-project']);
+  });
 });
 
 describe('FCM priority', () => {
