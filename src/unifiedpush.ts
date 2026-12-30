@@ -62,6 +62,9 @@ export async function sendUnifiedPush(
       ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
     };
   } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY') {
+      return { ok: false, status: 0, unregistered: true, reason: 'invalid subscription keys' };
+    }
     // Unlike a refused name, what a name resolves to changes: this is a temporary
     // failure, so one bad DNS answer doesn't cost the device its record.
     return { ok: false, status: 0, unregistered: false, reason: isNotPublicError(error) ? 'endpoint resolves to no public address' : failureReason(error) };

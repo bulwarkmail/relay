@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, ECDH, timingSafeEqual } from 'node:crypto';
 import { isPublicEndpointUrl } from './endpoint-guard.js';
 import type { WebPushSubscription } from './types.js';
 
@@ -83,6 +83,11 @@ export function normalizeKeys(value: unknown): { p256dh: string; auth: string } 
   const point = decodeKey(keys.p256dh, 256);
   const secret = decodeKey(keys.auth, 64);
   if (!point || point.length !== 65 || point[0] !== 4 || !secret || secret.length !== 16) return null;
+  try {
+    ECDH.convertKey(point, 'prime256v1');
+  } catch {
+    return null;
+  }
   return { p256dh: keys.p256dh as string, auth: keys.auth as string };
 }
 

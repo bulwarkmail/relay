@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { describe, it } from 'node:test';
 import { isPublicAddress, isPublicEndpointUrl } from './endpoint-guard.js';
 import {
@@ -121,17 +122,21 @@ describe('isValidUnifiedPushEndpoint', () => {
 });
 
 describe('isValidUnifiedPushKeys', () => {
-  const p256dh = 'B'.repeat(87); // typical uncompressed P-256 point, base64url
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  const p256dh = ecdh.getPublicKey().toString('base64url');
   const auth = 'a'.repeat(22); // typical 16-byte auth secret, base64url
 
-  it('accepts a plausible key set', () => {
+  it('accepts a valid P-256 key set', () => {
     assert.equal(isValidUnifiedPushKeys({ p256dh, auth }), true);
   });
 
-  it('rejects missing or truncated keys', () => {
+  it('rejects missing, truncated, or off-curve keys', () => {
     assert.equal(isValidUnifiedPushKeys(null), false);
     assert.equal(isValidUnifiedPushKeys({}), false);
     assert.equal(isValidUnifiedPushKeys({ p256dh, auth: 'short' }), false);
     assert.equal(isValidUnifiedPushKeys({ p256dh: 'short', auth }), false);
+    // 65 bytes starting with 0x04, but not a point on P-256.
+    assert.equal(isValidUnifiedPushKeys({ p256dh: 'B'.repeat(87), auth }), false);
   });
 });
