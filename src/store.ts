@@ -639,14 +639,16 @@ class SubscriptionStore {
         if (!mayUse(current, record.secretHash ?? null)) return { stored: false, reason: 'not-owner' };
         if (current.secretHash === undefined && record.secretHash !== undefined) return { stored: false, reason: 'taken' };
       }
+      const now = Date.now();
       let victim: string | null = null;
       if (!current) {
         const sameOrigin = existing !== undefined && this.origins.get(id) === address;
         if (address && !sameOrigin && (this.perAddress.get(address) ?? 0) >= (options.perAddress ?? Infinity)) {
-          return { stored: false, reason: 'address-full' };
+          victim = this.expiredFromAddress(address, now);
+          if (victim === null) return { stored: false, reason: 'address-full' };
         }
-        if (!expired && this.records.size >= (options.limit ?? Infinity)) {
-          victim = this.givesWay(Date.now());
+        if (victim === null && !expired && this.records.size >= (options.limit ?? Infinity)) {
+          victim = this.givesWay(now);
           if (victim === null) return { stored: false, reason: 'full' };
         }
       }
@@ -889,11 +891,28 @@ class SubscriptionStore {
     this.setOrigin(id, null);
   }
 
+  private expiredFromAddress(address: string, now: number): string | null {
+    for (const [id, origin] of this.origins) {
+      if (origin !== address) continue;
+      const record = this.records.get(id);
+      if (record && this.isExpired(record, now)) return id;
+    }
+    return null;
+  }
+
   // The record a new device takes the place of in a full store, or null: see
-  // SETUP_GRACE_MS. The first of each order is the only candidate there. While
-  // the first record without a collected code is in its first minutes, every
-  // other one is too, and no record with a code goes before them.
+  // SETUP_GRACE_MS. An already-expired record gives way first even before the
+  // hourly sweep runs. Otherwise the first of each order is the only candidate
+  // there. While the first record without a collected code is in its first
+  // minutes, every other one is too, and no record with a code goes before them.
   private givesWay(now: number): string | null {
+    for (const map of [this.unconfirmed, this.confirmed, this.delivered]) {
+      const head = map.keys().next();
+      if (!head.done) {
+        const record = this.records.get(head.value);
+        if (record && this.isExpired(record, now)) return head.value;
+      }
+    }
     const unconfirmed = this.unconfirmed.keys().next();
     const neverDelivered = unconfirmed.done ? this.confirmed.keys().next() : unconfirmed;
     if (!neverDelivered.done) {

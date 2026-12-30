@@ -86,3 +86,36 @@ describe('a re-registration racing a push or verification poll', () => {
     assert.equal(stored.codeCollectedAt, collectedAt);
   });
 });
+
+describe('expired records before the hourly sweep runs', () => {
+  it('give way instead of causing 507 on per-address or store limits', async () => {
+    const now = Date.now();
+    const mk = (fields: Record<string, unknown> = {}) => ({
+      kind: 'up' as const,
+      endpoint: 'https://push.example.org/exp',
+      keys: null,
+      verificationCode: null,
+      createdAt: now,
+      lastPushAt: null,
+      lastRegisteredAt: now,
+      ...fields,
+    });
+    // Per-address cap filled with expired records.
+    await subscriptionStore.put('expaddr1', mk({ createdAt: now - 8 * DAY, lastRegisteredAt: now - 8 * DAY }), { address: '198.51.100.42', perAddress: 2 });
+    await subscriptionStore.put('expaddr2', mk({ createdAt: now - 8 * DAY, lastRegisteredAt: now - 8 * DAY }), { address: '198.51.100.42', perAddress: 2 });
+    const added = await subscriptionStore.put('expaddr3', mk(), { address: '198.51.100.42', perAddress: 2 });
+    assert.equal(added.stored, true);
+    assert.ok(added.evicted && (added.evicted.id === 'expaddr1' || added.evicted.id === 'expaddr2'));
+    await subscriptionStore.delete('expaddr1');
+    await subscriptionStore.delete('expaddr2');
+
+    // Store limit filled with fresh unconfirmed records, an active delivered record, and an expired confirmed record.
+    const currentSize = await subscriptionStore.size();
+    await subscriptionStore.put('expfull_unconf', mk(), { limit: currentSize + 3 });
+    await subscriptionStore.put('expfull_deliv', mk({ createdAt: now - DAY, lastPushAt: now }), { limit: currentSize + 3 });
+    await subscriptionStore.put('expfull_conf', mk({ createdAt: now - 95 * DAY, lastRegisteredAt: now - 95 * DAY, codeCollectedAt: now - 95 * DAY }), { limit: currentSize + 3 });
+    const admitted = await subscriptionStore.put('expfull_new', mk(), { limit: currentSize + 3 });
+    assert.equal(admitted.stored, true);
+    assert.equal(admitted.evicted?.id, 'expfull_conf');
+  });
+});
