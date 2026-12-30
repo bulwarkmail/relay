@@ -121,3 +121,36 @@ describe('isSenderMismatch', () => {
     assert.equal(isSenderMismatch(404, 'NOT_FOUND', 'SenderId mismatch'), false);
   });
 });
+
+describe('cached FCM access token recovery', () => {
+  it('re-mints and retries once when a cached token is rejected with 401', async () => {
+    let minted = 0;
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://oauth.test/token') {
+        minted++;
+        return new Response(JSON.stringify({ access_token: `tok-${minted}`, expires_in: 3600 }), { status: 200 });
+      }
+      const auth = new Headers(init?.headers).get('authorization');
+      if (minted === 1 && auth === 'Bearer tok-1') {
+        // First push uses tok-1 fine; afterwards tok-1 is revoked.
+        if (sends.length === 0) {
+          sends.push('ok-1');
+          return new Response(JSON.stringify({ name: 'm1' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: { code: 401, status: 'UNAUTHENTICATED', message: 'revoked' } }), { status: 401 });
+      }
+      if (auth === 'Bearer tok-2') {
+        sends.push('ok-2');
+        return new Response(JSON.stringify({ name: 'm2' }), { status: 200 });
+      }
+      return new Response('{}', { status: 401 });
+    }) as typeof fetch;
+
+    assert.equal((await sendFcmPush(record('new-project:1'), payload, high)).ok, true);
+    const second = await sendFcmPush(record('new-project:1'), payload, high);
+    assert.equal(second.ok, true);
+    assert.equal(minted, 2);
+    assert.deepEqual(sends, ['ok-1', 'ok-2']);
+  });
+});

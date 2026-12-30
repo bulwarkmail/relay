@@ -23,6 +23,8 @@ interface ServiceAccount {
  */
 interface FcmProject {
   account: ServiceAccount;
+  // expiresAt uses performance.now() so a backward wall-clock jump cannot extend
+  // a cached token past Google's expiry.
   accessToken: { token: string; expiresAt: number } | null;
 }
 
@@ -77,14 +79,17 @@ function base64url(buf: Buffer | string): string {
   return b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function mintAccessToken(project: FcmProject, signal: AbortSignal): Promise<string> {
-  const now = Date.now();
-  if (project.accessToken && project.accessToken.expiresAt - 60_000 > now) {
-    return project.accessToken.token;
+async function mintAccessToken(
+  project: FcmProject,
+  signal: AbortSignal,
+): Promise<{ token: string; reused: boolean }> {
+  const monoNow = performance.now();
+  if (project.accessToken && project.accessToken.expiresAt - 60_000 > monoNow) {
+    return { token: project.accessToken.token, reused: true };
   }
 
   const { account } = project;
-  const iat = Math.floor(now / 1000);
+  const iat = Math.floor(Date.now() / 1000);
   const exp = iat + 3600;
   const header = { alg: 'RS256', typ: 'JWT', kid: account.private_key_id };
   const claim = {
@@ -114,11 +119,12 @@ async function mintAccessToken(project: FcmProject, signal: AbortSignal): Promis
     throw new Error(`FCM oauth2 token failed: ${res.status} ${await res.text()}`);
   }
   const body = (await res.json()) as { access_token: string; expires_in: number };
+  const lifetimeMs = Number.isFinite(body.expires_in) && body.expires_in > 0 ? body.expires_in * 1000 : 0;
   project.accessToken = {
     token: body.access_token,
-    expiresAt: now + body.expires_in * 1000,
+    expiresAt: performance.now() + lifetimeMs,
   };
-  return body.access_token;
+  return { token: body.access_token, reused: false };
 }
 
 /**
@@ -177,9 +183,10 @@ async function sendWithProject(
   payload: ForwardPayload,
   priority: 'HIGH' | 'NORMAL',
   signal: AbortSignal,
+  retriedAuth = false,
 ): Promise<FcmSendResult & { senderMismatch: boolean; projectId: string }> {
   const { account } = project;
-  const accessToken = await mintAccessToken(project, signal);
+  const { token: accessToken, reused } = await mintAccessToken(project, signal);
   // Data-only push so onMessageReceived always fires — the app enriches it
   // (sender/subject/avatar) via JMAP fetch before posting a notification.
   // FCM data values must be strings, hence the JSON-encoded fields.
@@ -212,6 +219,13 @@ async function sendWithProject(
       signal,
     },
   );
+
+  // A cached OAuth2 token can be revoked or expire early; drop it and retry once.
+  if (res.status === 401 && reused && !retriedAuth) {
+    await res.arrayBuffer().catch(() => undefined);
+    if (project.accessToken?.token === accessToken) project.accessToken = null;
+    return sendWithProject(project, record, payload, priority, signal, true);
+  }
 
   const rawBody = await res.text();
   let parsed: unknown = rawBody;
