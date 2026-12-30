@@ -99,6 +99,11 @@ describe('apnsJwt', () => {
     assert.equal(apnsJwt(config, 1_700_000_000_000 + 39 * 60_000), first);
     assert.notEqual(apnsJwt(config, 1_700_000_000_000 + 41 * 60_000), first);
   });
+
+  it('signs a new token if the system clock steps backward', () => {
+    const first = apnsJwt(config, 1_700_000_000_000);
+    assert.notEqual(apnsJwt(config, 1_700_000_000_000 - 60_000), first);
+  });
 });
 
 describe('sendApnsPush', () => {
@@ -155,5 +160,34 @@ describe('sendApnsPush', () => {
     assert.equal(result.ok, false);
     assert.equal(result.status, 0);
     assert.equal(seen, null);
+  });
+
+  it('re-signs and retries once when APNs rejects a cached token as expired', async () => {
+    // Prime the cached JWT using an older timestamp so the refreshed token differs.
+    const oldToken = apnsJwt(config, Date.now() - 10_000);
+    let calls = 0;
+    const seenTokens: string[] = [];
+    server.removeAllListeners('stream');
+    server.on('stream', (stream, headers) => {
+      stream.resume();
+      stream.on('end', () => {
+        calls++;
+        const auth = String(headers.authorization ?? '');
+        seenTokens.push(auth);
+        if (auth === `bearer ${oldToken}`) {
+          stream.respond({ ':status': 403, 'content-type': 'application/json' });
+          stream.end('{"reason":"ExpiredProviderToken"}');
+        } else {
+          stream.respond({ ':status': 200, 'content-type': 'application/json' });
+          stream.end();
+        }
+      });
+    });
+
+    const result = await sendApnsPush(record, payload);
+    assert.equal(result.ok, true);
+    assert.equal(calls, 2);
+    assert.equal(seenTokens[0], `bearer ${oldToken}`);
+    assert.notEqual(seenTokens[1], seenTokens[0]);
   });
 });
