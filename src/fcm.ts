@@ -25,8 +25,12 @@ interface FcmProject {
   account: ServiceAccount;
   // expiresAt uses performance.now() so a backward wall-clock jump cannot extend
   // a cached token past Google's expiry.
-  accessToken: { token: string; expiresAt: number } | null;
+  accessToken: { token: string; mintedAt: number; expiresAt: number } | null;
 }
+
+// A refused token is replaced only once it is this old: Google refusing every
+// token (a key taken back) would otherwise mean a new one with every push.
+const REMINT_MIN_MS = 60_000;
 
 let cachedProjects: FcmProject[] | null = null;
 
@@ -85,10 +89,10 @@ function base64url(buf: Buffer | string): string {
 async function mintAccessToken(
   project: FcmProject,
   signal: AbortSignal,
-): Promise<{ token: string; reused: boolean }> {
+): Promise<{ token: string; mintedAt: number }> {
   const monoNow = performance.now();
   if (project.accessToken && project.accessToken.expiresAt - 60_000 > monoNow) {
-    return { token: project.accessToken.token, reused: true };
+    return project.accessToken;
   }
 
   const { account } = project;
@@ -123,11 +127,9 @@ async function mintAccessToken(
   }
   const body = (await res.json()) as { access_token: string; expires_in: number };
   const lifetimeMs = Number.isFinite(body.expires_in) && body.expires_in > 0 ? body.expires_in * 1000 : 0;
-  project.accessToken = {
-    token: body.access_token,
-    expiresAt: performance.now() + lifetimeMs,
-  };
-  return { token: body.access_token, reused: false };
+  const mintedAt = performance.now();
+  project.accessToken = { token: body.access_token, mintedAt, expiresAt: mintedAt + lifetimeMs };
+  return project.accessToken;
 }
 
 /**
@@ -210,7 +212,7 @@ async function sendWithProject(
   retriedAuth = false,
 ): Promise<FcmSendResult & { senderMismatch: boolean; projectId: string }> {
   const { account } = project;
-  const { token: accessToken, reused } = await mintAccessToken(project, signal);
+  const { token: accessToken, mintedAt } = await mintAccessToken(project, signal);
   // Data-only push so onMessageReceived always fires — the app enriches it
   // (sender/subject/avatar) via JMAP fetch before posting a notification.
   // FCM data values must be strings, hence the JSON-encoded fields.
@@ -245,7 +247,7 @@ async function sendWithProject(
   );
 
   // A cached OAuth2 token can be revoked or expire early; drop it and retry once.
-  if (res.status === 401 && reused && !retriedAuth) {
+  if (res.status === 401 && !retriedAuth && performance.now() - mintedAt >= REMINT_MIN_MS) {
     await res.arrayBuffer().catch(() => undefined);
     if (project.accessToken?.token === accessToken) project.accessToken = null;
     return sendWithProject(project, record, payload, priority, signal, true);

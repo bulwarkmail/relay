@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import { fcmPriority, isSenderMismatch, MAX_PROJECT_CACHE, resetFcmState, sendFcmPush } from './fcm.js';
 import type { DeliveryOptions } from './forward-policy.js';
 import type { FcmSubscriptionRecord, ForwardPayload } from './types.js';
@@ -164,6 +164,25 @@ describe('isSenderMismatch', () => {
 });
 
 describe('cached FCM access token recovery', () => {
+  const realNow = performance.now.bind(performance);
+  const later = (ms: number) => mock.method(performance, 'now', () => realNow() + ms);
+  afterEach(() => mock.restoreAll());
+
+  it('does not ask for a new token with every push when Google refuses them all', async () => {
+    let minted = 0;
+    globalThis.fetch = (async (input: string | URL) => {
+      if (String(input) !== 'https://oauth.test/token') return new Response('{}', { status: 401 });
+      minted++;
+      return new Response(JSON.stringify({ access_token: `tok-${minted}`, expires_in: 3600 }), { status: 200 });
+    }) as typeof fetch;
+
+    for (let i = 0; i < 5; i++) await sendFcmPush(record('new-project:1'), payload, high);
+    assert.equal(minted, 1);
+    later(61_000);
+    for (let i = 0; i < 5; i++) await sendFcmPush(record('new-project:1'), payload, high);
+    assert.equal(minted, 2);
+  });
+
   it('re-mints and retries once when a cached token is rejected with 401', async () => {
     let minted = 0;
     globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
@@ -189,6 +208,7 @@ describe('cached FCM access token recovery', () => {
     }) as typeof fetch;
 
     assert.equal((await sendFcmPush(record('new-project:1'), payload, high)).ok, true);
+    later(61_000);
     const second = await sendFcmPush(record('new-project:1'), payload, high);
     assert.equal(second.ok, true);
     assert.equal(minted, 2);

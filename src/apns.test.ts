@@ -162,6 +162,21 @@ describe('sendApnsPush', () => {
     assert.equal(seen, null);
   });
 
+  it('signs one new token, not one per push, when APNs calls them all expired', async () => {
+    const seen = new Set<string>();
+    server.removeAllListeners('stream');
+    server.on('stream', (stream, headers) => {
+      stream.resume();
+      stream.on('end', () => {
+        seen.add(String(headers.authorization));
+        stream.respond({ ':status': 403, 'content-type': 'application/json' });
+        stream.end('{"reason":"ExpiredProviderToken"}');
+      });
+    });
+    for (let i = 0; i < 5; i++) assert.equal((await sendApnsPush(record, payload)).status, 403);
+    assert.equal(seen.size, 2);
+  });
+
   it('re-signs and retries once when APNs rejects a cached token as expired', async () => {
     // Prime the cached JWT using an older timestamp so the refreshed token differs.
     const oldToken = apnsJwt(config, Date.now() - 10_000);

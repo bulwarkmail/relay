@@ -34,6 +34,10 @@ export interface ApnsConfig {
 
 let configPromise: Promise<ApnsConfig | null> | null = null;
 let cachedJwt: { token: string; issuedAt: number } | null = null;
+// Apple refuses a provider that sends new tokens more often than every 20 minutes.
+// A clock that is wrong for good would otherwise mean a new one with every push.
+const RESIGN_MIN_MS = 20 * 60_000;
+let resignedAt = -Infinity;
 const sessions = new Map<string, http2.ClientHttp2Session>();
 
 async function loadConfig(): Promise<ApnsConfig | null> {
@@ -65,6 +69,7 @@ export function getApnsConfig(): Promise<ApnsConfig | null> {
 export function resetApnsState(config?: ApnsConfig | null): void {
   configPromise = config === undefined ? null : Promise.resolve(config);
   cachedJwt = null;
+  resignedAt = -Infinity;
   for (const session of sessions.values()) session.close();
   sessions.clear();
 }
@@ -227,12 +232,13 @@ export async function sendApnsPush(
   const jwt = apnsJwt(config);
   const reused = prior !== undefined && prior === jwt;
   const result = await sendOnce(origin, config, record, body, jwt, Math.max(1, deadlineAt - performance.now()), collapseId);
-  if (result.status === 403 && result.reason === 'ExpiredProviderToken') {
-    if (cachedJwt?.token === jwt) cachedJwt = null;
-    const remaining = deadlineAt - performance.now();
-    if (reused && remaining > 0) {
-      return sendOnce(origin, config, record, body, apnsJwt(config), Math.max(1, remaining), collapseId);
-    }
+  if (result.status !== 403 || result.reason !== 'ExpiredProviderToken' || !reused) return result;
+  // The first push to hear of it signs a new token, the others go out with that one.
+  if (cachedJwt?.token === jwt) {
+    if (performance.now() - resignedAt < RESIGN_MIN_MS) return result;
+    resignedAt = performance.now();
+    cachedJwt = null;
   }
-  return result;
+  const remaining = deadlineAt - performance.now();
+  return remaining > 0 ? sendOnce(origin, config, record, body, apnsJwt(config), remaining, collapseId) : result;
 }
