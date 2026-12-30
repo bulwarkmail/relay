@@ -936,12 +936,12 @@ class SubscriptionStore {
     if (record && recordBytes(record) > MAX_RECORD_BYTES) throw new Error('the record is larger than a record may be');
     await this.checkLock();
     if (this.journalBytes === 0 && !this.snapshotNumbered) {
-      if (Date.now() < this.foldRetryAt) {
+      if (performance.now() < this.foldRetryAt) {
         storeWriteFailures.inc();
         throw new Error('the first snapshot could not be written; it is tried again a minute after the last try');
       }
       await this.fold().catch((error: unknown) => {
-        this.foldRetryAt = Date.now() + FOLD_RETRY_MS;
+        this.foldRetryAt = performance.now() + FOLD_RETRY_MS;
         throw error;
       });
     }
@@ -983,9 +983,9 @@ class SubscriptionStore {
   // change is on disk in the journal already, so a snapshot that fails costs
   // nothing but a later try.
   private async foldIfDue(): Promise<void> {
-    if (this.journalBytes <= Math.max(this.snapshotBytes, MIN_FOLD_BYTES) || Date.now() < this.foldRetryAt) return;
+    if (this.journalBytes <= Math.max(this.snapshotBytes, MIN_FOLD_BYTES) || performance.now() < this.foldRetryAt) return;
     await this.fold().catch(() => {
-      this.foldRetryAt = Date.now() + FOLD_RETRY_MS;
+      this.foldRetryAt = performance.now() + FOLD_RETRY_MS;
     });
   }
 

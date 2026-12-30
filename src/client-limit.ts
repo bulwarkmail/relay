@@ -155,7 +155,8 @@ export class TokenBuckets {
     const burst = this.burst();
     const refillMs = this.refillMs();
     const bucket = this.buckets.get(key);
-    const tokens = bucket ? Math.min(burst, bucket.tokens + (now - bucket.updatedAt) / refillMs) : burst;
+    const elapsed = bucket ? Math.max(0, now - bucket.updatedAt) : 0;
+    const tokens = bucket ? Math.min(burst, bucket.tokens + elapsed / refillMs) : burst;
     return tokens < 1 ? Math.max(1, Math.ceil(((1 - tokens) * refillMs) / 1000)) : null;
   }
 
@@ -164,7 +165,8 @@ export class TokenBuckets {
     const burst = this.burst();
     const refillMs = this.refillMs();
     const bucket = this.buckets.get(key);
-    const tokens = bucket ? Math.min(burst, bucket.tokens + (now - bucket.updatedAt) / refillMs) : burst;
+    const elapsed = bucket ? Math.max(0, now - bucket.updatedAt) : 0;
+    const tokens = bucket ? Math.min(burst, bucket.tokens + elapsed / refillMs) : burst;
     if (tokens < 1) {
       this.buckets.set(key, { tokens, updatedAt: now });
       return Math.max(1, Math.ceil(((1 - tokens) * refillMs) / 1000));
@@ -178,6 +180,10 @@ export class TokenBuckets {
     const burst = this.burst();
     const refillMs = this.refillMs();
     for (const [key, bucket] of this.buckets) {
+      if (now < bucket.updatedAt) {
+        bucket.updatedAt = now;
+        continue;
+      }
       if (bucket.tokens + (now - bucket.updatedAt) / refillMs >= burst) this.buckets.delete(key);
     }
   }

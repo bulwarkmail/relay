@@ -267,21 +267,27 @@ class ForwardPolicy {
   private endpointBuckets = new TokenBuckets(() => ENDPOINT_BURST, () => ENDPOINT_REFILL_MS);
   // By device: every id on an endpoint waits, and a new registration of the same
   // endpoint doesn't end what the service asked for.
-  private backoffs = new Map<string, number>();
+  private backoffs = new Map<string, { until: number; durationMs: number }>();
   // Per host: the devices throttled in the window, with the client address each
   // was registered from (null where the relay can't tell).
-  private hostThrottles = new Map<string, { devices: Map<string, string | null>; windowStart: number; until: number }>();
+  private hostThrottles = new Map<string, { devices: Map<string, string | null>; windowStart: number; until: number; holdMs: number }>();
 
   /** Whether this push should stay here for now. Takes a token of each budget when it goes out. */
   hold(id: string, record: SubscriptionRecord, now = Date.now()): Hold | null {
     const device = deviceOf(record);
-    const until = this.backoffs.get(device);
-    if (until !== undefined && until > now) {
-      return { reason: 'push-service-backoff', retryAfterSeconds: Math.ceil((until - now) / 1000) };
+    const backoff = this.backoffs.get(device);
+    if (backoff) {
+      if (backoff.until - now > backoff.durationMs) backoff.until = now + backoff.durationMs;
+      if (backoff.until > now) {
+        return { reason: 'push-service-backoff', retryAfterSeconds: Math.ceil((backoff.until - now) / 1000) };
+      }
     }
     const host = this.hostThrottles.get(holdKey(record));
-    if (host && host.until > now) {
-      return { reason: 'push-service-throttle', retryAfterSeconds: Math.ceil((host.until - now) / 1000) };
+    if (host) {
+      if (host.until - now > host.holdMs) host.until = now + host.holdMs;
+      if (host.until > now) {
+        return { reason: 'push-service-throttle', retryAfterSeconds: Math.ceil((host.until - now) / 1000) };
+      }
     }
     const forId = this.buckets.wait(id, now);
     if (forId !== null) return { reason: 'rate-limit', retryAfterSeconds: forId };
@@ -300,24 +306,28 @@ class ForwardPolicy {
     const throttled = result.status === 429;
     if (!throttled && result.retryAfterSeconds === undefined) return;
     const seconds = Math.min(result.retryAfterSeconds ?? DEFAULT_BACKOFF_SECONDS, MAX_BACKOFF_SECONDS);
+    const durationMs = seconds * 1000;
     const device = deviceOf(record);
     this.backoffs.delete(device);
-    this.backoffs.set(device, now + seconds * 1000);
+    this.backoffs.set(device, { until: now + durationMs, durationMs });
     if (this.backoffs.size > MAX_BACKOFFS) this.backoffs.delete(this.backoffs.keys().next().value!);
     // A record that never got a push through says nothing about the service's
     // quota for everybody else, and anyone can make one.
     if (!throttled || record.lastPushAt == null) return;
     const name = holdKey(record);
     const host = this.hostThrottles.get(name);
-    const current = host && now - host.windowStart < HOST_WINDOW_MS
+    if (host && host.until - now > host.holdMs) host.until = now + host.holdMs;
+    const current = host && now >= host.windowStart && now - host.windowStart < HOST_WINDOW_MS
       ? host
-      : { devices: new Map<string, string | null>(), windowStart: now, until: host?.until ?? 0 };
+      : { devices: new Map<string, string | null>(), windowStart: now, until: host?.until ?? 0, holdMs: host?.holdMs ?? 0 };
     const limit = positiveEnv('PUSH_HOST_THROTTLE_LIMIT', 20);
     const throttledDevice = hostDeviceOf(record);
     if (current.devices.size < limit) current.devices.set(throttledDevice, address);
     else if (!current.devices.has(throttledDevice)) makeRoom(current.devices, throttledDevice, address);
     if (current.devices.size >= limit && addressesOf(current.devices) >= Math.min(HOST_HOLD_MIN_ADDRESSES, limit)) {
-      current.until = now + Math.min(seconds, MAX_HOST_HOLD_SECONDS) * 1000;
+      const holdMs = Math.min(seconds, MAX_HOST_HOLD_SECONDS) * 1000;
+      current.until = now + holdMs;
+      current.holdMs = holdMs;
     }
     this.hostThrottles.set(name, current);
   }
@@ -326,9 +336,15 @@ class ForwardPolicy {
   // this hearing of it. Only what has run out goes.
   prune(now = Date.now()): void {
     for (const [name, host] of this.hostThrottles) {
-      if (now - host.windowStart >= HOST_WINDOW_MS && host.until <= now) this.hostThrottles.delete(name);
+      if (host.until - now > host.holdMs) host.until = now + host.holdMs;
+      if ((now < host.windowStart || now - host.windowStart >= HOST_WINDOW_MS) && host.until <= now) {
+        this.hostThrottles.delete(name);
+      }
     }
-    for (const [device, until] of this.backoffs) if (until <= now) this.backoffs.delete(device);
+    for (const [device, backoff] of this.backoffs) {
+      if (backoff.until - now > backoff.durationMs) backoff.until = now + backoff.durationMs;
+      if (backoff.until <= now) this.backoffs.delete(device);
+    }
     this.buckets.prune(now);
     this.endpointBuckets.prune(now);
   }
