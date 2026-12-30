@@ -32,6 +32,9 @@ let cachedProjects: FcmProject[] | null = null;
 
 /** The project that last accepted each token, so it is tried first. */
 const projectForToken = new Map<string, string>();
+// Bounded like the subscription store: rotated, expired and deleted tokens
+// never leave here on their own.
+export const MAX_PROJECT_CACHE = 50_000;
 
 async function readAccount(filePath: string): Promise<ServiceAccount> {
   return JSON.parse(await fs.readFile(filePath, 'utf8')) as ServiceAccount;
@@ -186,7 +189,13 @@ export async function sendFcmPush(
     result = await sendWithProject(project, record, payload, fcmPriority(delivery.urgency), signal);
     if (!result.senderMismatch) break;
   }
-  if (result.ok && result.projectId) projectForToken.set(record.fcmToken, result.projectId);
+  if (result.ok && result.projectId && projects.length > 1) {
+    projectForToken.delete(record.fcmToken);
+    projectForToken.set(record.fcmToken, result.projectId);
+    if (projectForToken.size > MAX_PROJECT_CACHE) {
+      projectForToken.delete(projectForToken.keys().next().value!);
+    }
+  }
   if (result.unregistered) projectForToken.delete(record.fcmToken);
   const { senderMismatch: _mismatch, projectId: _project, ...rest } = result;
   return rest;

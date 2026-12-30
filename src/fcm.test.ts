@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { fcmPriority, isSenderMismatch, resetFcmState, sendFcmPush } from './fcm.js';
+import { fcmPriority, isSenderMismatch, MAX_PROJECT_CACHE, resetFcmState, sendFcmPush } from './fcm.js';
 import type { DeliveryOptions } from './forward-policy.js';
 import type { FcmSubscriptionRecord, ForwardPayload } from './types.js';
 
@@ -123,6 +123,18 @@ describe('sendFcmPush across Firebase projects', () => {
 
     const result = await sendFcmPush(record('old-project:2'), payload, high);
     assert.equal(result.ok, true);
+    assert.deepEqual(sends, ['new-project', 'old-project']);
+  });
+
+  it('evicts the oldest token from the project cache once it reaches its bound', async () => {
+    // Remember old-project:0, then fill the cache past its bound with other tokens.
+    assert.equal((await sendFcmPush(record('old-project:0'), payload, high)).ok, true);
+    for (let i = 1; i <= MAX_PROJECT_CACHE; i++) {
+      await sendFcmPush(record(`new-project:${i}`), payload, high);
+    }
+    sends.length = 0;
+    assert.equal((await sendFcmPush(record('old-project:0'), payload, high)).ok, true);
+    // Evicted, so it falls back from the main project again instead of growing forever.
     assert.deepEqual(sends, ['new-project', 'old-project']);
   });
 });
