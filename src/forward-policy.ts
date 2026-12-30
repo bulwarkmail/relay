@@ -303,6 +303,7 @@ class ForwardPolicy {
    * was registered from, null when the relay can't tell.
    */
   note(record: SubscriptionRecord, result: SendResult, address: string | null, now = Date.now()): void {
+    if (result.ok || result.unregistered) return;
     const throttled = result.status === 429;
     if (!throttled && result.retryAfterSeconds === undefined) return;
     const seconds = Math.min(result.retryAfterSeconds ?? DEFAULT_BACKOFF_SECONDS, MAX_BACKOFF_SECONDS);
@@ -326,8 +327,11 @@ class ForwardPolicy {
     else if (!current.devices.has(throttledDevice)) makeRoom(current.devices, throttledDevice, address);
     if (current.devices.size >= limit && addressesOf(current.devices) >= Math.min(HOST_HOLD_MIN_ADDRESSES, limit)) {
       const holdMs = Math.min(seconds, MAX_HOST_HOLD_SECONDS) * 1000;
-      current.until = now + holdMs;
-      current.holdMs = holdMs;
+      const nextUntil = now + holdMs;
+      if (nextUntil > current.until) {
+        current.until = nextUntil;
+        current.holdMs = Math.max(current.holdMs, holdMs);
+      }
     }
     this.hostThrottles.set(name, current);
   }
