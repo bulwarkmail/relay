@@ -23,13 +23,22 @@ interface ServiceAccount {
  */
 interface FcmProject {
   account: ServiceAccount;
-  accessToken: { token: string; expiresAt: number } | null;
+  // expiresAt uses performance.now() so a backward wall-clock jump cannot extend
+  // a cached token past Google's expiry.
+  accessToken: { token: string; mintedAt: number; expiresAt: number } | null;
 }
+
+// A refused token is replaced only once it is this old: Google refusing every
+// token (a key taken back) would otherwise mean a new one with every push.
+const REMINT_MIN_MS = 60_000;
 
 let cachedProjects: FcmProject[] | null = null;
 
 /** The project that last accepted each token, so it is tried first. */
 const projectForToken = new Map<string, string>();
+// Bounded like the subscription store: rotated, expired and deleted tokens
+// never leave here on their own.
+export const MAX_PROJECT_CACHE = 50_000;
 
 async function readAccount(filePath: string): Promise<ServiceAccount> {
   return JSON.parse(await fs.readFile(filePath, 'utf8')) as ServiceAccount;
@@ -77,14 +86,17 @@ function base64url(buf: Buffer | string): string {
   return b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function mintAccessToken(project: FcmProject, signal: AbortSignal): Promise<string> {
-  const now = Date.now();
-  if (project.accessToken && project.accessToken.expiresAt - 60_000 > now) {
-    return project.accessToken.token;
+async function mintAccessToken(
+  project: FcmProject,
+  signal: AbortSignal,
+): Promise<{ token: string; mintedAt: number }> {
+  const monoNow = performance.now();
+  if (project.accessToken && project.accessToken.expiresAt - 60_000 > monoNow) {
+    return project.accessToken;
   }
 
   const { account } = project;
-  const iat = Math.floor(now / 1000);
+  const iat = Math.floor(Date.now() / 1000);
   const exp = iat + 3600;
   const header = { alg: 'RS256', typ: 'JWT', kid: account.private_key_id };
   const claim = {
@@ -114,19 +126,33 @@ async function mintAccessToken(project: FcmProject, signal: AbortSignal): Promis
     throw new Error(`FCM oauth2 token failed: ${res.status} ${await res.text()}`);
   }
   const body = (await res.json()) as { access_token: string; expires_in: number };
-  project.accessToken = {
-    token: body.access_token,
-    expiresAt: now + body.expires_in * 1000,
-  };
-  return body.access_token;
+  const lifetimeMs = Number.isFinite(body.expires_in) && body.expires_in > 0 ? body.expires_in * 1000 : 0;
+  const mintedAt = performance.now();
+  project.accessToken = { token: body.access_token, mintedAt, expiresAt: mintedAt + lifetimeMs };
+  return project.accessToken;
 }
 
 /**
  * FCM's answer to a token from another Firebase project: 403 with
  * PERMISSION_DENIED "SenderId mismatch" (SENDER_ID_MISMATCH in the details).
  */
-export function isSenderMismatch(status: number, errStatus: string, message: string): boolean {
-  return status === 403 && (errStatus === 'SENDER_ID_MISMATCH' || /sender ?id mismatch/i.test(message));
+export function isSenderMismatch(
+  status: number,
+  errStatus: string,
+  message: string,
+  details?: unknown,
+): boolean {
+  if (status !== 403) return false;
+  if (errStatus === 'SENDER_ID_MISMATCH' || /sender ?id mismatch/i.test(message)) return true;
+  return (
+    Array.isArray(details) &&
+    details.some(
+      (item) =>
+        !!item &&
+        typeof item === 'object' &&
+        (item as { errorCode?: unknown }).errorCode === 'SENDER_ID_MISMATCH',
+    )
+  );
 }
 
 export interface FcmSendResult extends SendResult {
@@ -165,7 +191,13 @@ export async function sendFcmPush(
     result = await sendWithProject(project, record, payload, fcmPriority(delivery.urgency), signal);
     if (!result.senderMismatch) break;
   }
-  if (result.ok && result.projectId) projectForToken.set(record.fcmToken, result.projectId);
+  if (result.ok && result.projectId && projects.length > 1) {
+    projectForToken.delete(record.fcmToken);
+    projectForToken.set(record.fcmToken, result.projectId);
+    if (projectForToken.size > MAX_PROJECT_CACHE) {
+      projectForToken.delete(projectForToken.keys().next().value!);
+    }
+  }
   if (result.unregistered) projectForToken.delete(record.fcmToken);
   const { senderMismatch: _mismatch, projectId: _project, ...rest } = result;
   return rest;
@@ -177,9 +209,10 @@ async function sendWithProject(
   payload: ForwardPayload,
   priority: 'HIGH' | 'NORMAL',
   signal: AbortSignal,
+  retriedAuth = false,
 ): Promise<FcmSendResult & { senderMismatch: boolean; projectId: string }> {
   const { account } = project;
-  const accessToken = await mintAccessToken(project, signal);
+  const { token: accessToken, mintedAt } = await mintAccessToken(project, signal);
   // Data-only push so onMessageReceived always fires — the app enriches it
   // (sender/subject/avatar) via JMAP fetch before posting a notification.
   // FCM data values must be strings, hence the JSON-encoded fields.
@@ -213,6 +246,13 @@ async function sendWithProject(
     },
   );
 
+  // A cached OAuth2 token can be revoked or expire early; drop it and retry once.
+  if (res.status === 401 && !retriedAuth && performance.now() - mintedAt >= REMINT_MIN_MS) {
+    await res.arrayBuffer().catch(() => undefined);
+    if (project.accessToken?.token === accessToken) project.accessToken = null;
+    return sendWithProject(project, record, payload, priority, signal, true);
+  }
+
   const rawBody = await res.text();
   let parsed: unknown = rawBody;
   try {
@@ -223,7 +263,7 @@ async function sendWithProject(
 
   const fcmError =
     typeof parsed === 'object' && parsed && 'error' in parsed
-      ? (parsed as { error?: { status?: string; message?: string } }).error
+      ? (parsed as { error?: { status?: string; message?: string; details?: unknown } }).error
       : undefined;
   const errStatus = fcmError?.status ?? '';
   const unregistered =
@@ -234,7 +274,7 @@ async function sendWithProject(
     ok: res.ok,
     status: res.status,
     unregistered,
-    senderMismatch: isSenderMismatch(res.status, errStatus, fcmError?.message ?? ''),
+    senderMismatch: isSenderMismatch(res.status, errStatus, fcmError?.message ?? '', fcmError?.details),
     projectId: account.project_id,
     reason: res.ok
       ? undefined

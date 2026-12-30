@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { TokenBuckets } from './client-limit.js';
 import { forwardPolicy } from './forward-policy.js';
 import type { SubscriptionRecord } from './types.js';
 import { normalizeEndpoint } from './validation.js';
@@ -195,5 +196,90 @@ describe('one endpoint written many ways', () => {
     assert.equal(forwardPolicy.hold(`bystander-${n++}`, device(100), now), null, 'one address held the host');
     for (let i = 20; i < 30; i++) forwardPolicy.note(device(i), throttled, `198.51.100.${i}`, now);
     assert.equal(forwardPolicy.hold(`bystander-${n++}`, device(101), now)?.reason, 'push-service-throttle');
+  });
+});
+
+describe('when the system clock steps backward', () => {
+  it('does not drive token buckets negative or lock out clients', () => {
+    const buckets = new TokenBuckets(() => 5, () => 2000);
+    const t = 1_700_000_000_000;
+    assert.equal(buckets.take('client-a', t), null);
+    assert.equal(buckets.take('client-a', t - 3_600_000), null);
+    assert.equal(buckets.wait('client-a', t - 3_600_000), null);
+  });
+
+  it('keeps backoffs and host holds bounded to their requested duration', () => {
+    const t = 1_700_000_000_000;
+    const throttled = { ok: false, status: 429, unregistered: false, retryAfterSeconds: 60 };
+    const rec: SubscriptionRecord = {
+      kind: 'web',
+      webPush: { endpoint: 'https://clock-step.example.org/device-1', keys: { p256dh: 'p', auth: 'a' } },
+      verificationCode: null,
+      createdAt: 0,
+      lastPushAt: t - 1000,
+    };
+    forwardPolicy.note(rec, throttled, '198.51.100.1', t);
+    const held = forwardPolicy.hold('clock-sub', rec, t - 3_600_000);
+    assert.equal(held?.reason, 'push-service-backoff');
+    assert.ok((held?.retryAfterSeconds ?? 0) <= 60, `held for ${held?.retryAfterSeconds}s`);
+    assert.equal(forwardPolicy.hold('clock-sub', rec, t - 3_600_000 + 61_000), null);
+
+    // Host hold also stays bounded across a backward jump.
+    for (let i = 0; i < 20; i++) {
+      const d: SubscriptionRecord = {
+        kind: 'web',
+        webPush: { endpoint: `https://clock-host.example.org/d-${i}`, keys: { p256dh: 'p', auth: 'a' } },
+        verificationCode: null,
+        createdAt: 0,
+        lastPushAt: t - 1000,
+      };
+      forwardPolicy.note(d, throttled, `198.51.100.${i}`, t);
+    }
+    const bystander: SubscriptionRecord = {
+      kind: 'web',
+      webPush: { endpoint: 'https://clock-host.example.org/other', keys: { p256dh: 'p', auth: 'a' } },
+      verificationCode: null,
+      createdAt: 0,
+      lastPushAt: t - 1000,
+    };
+    const hostHeld = forwardPolicy.hold('clock-bystander', bystander, t - 3_600_000);
+    assert.equal(hostHeld?.reason, 'push-service-throttle');
+    assert.ok((hostHeld?.retryAfterSeconds ?? 0) <= 60, `host held for ${hostHeld?.retryAfterSeconds}s`);
+    assert.equal(forwardPolicy.hold('clock-bystander', bystander, t - 3_600_000 + 61_000), null);
+  });
+});
+
+describe('host hold duration and non-throttled Retry-After', () => {
+  it('does not shorten an active host hold when a concurrent 429 carries a smaller Retry-After', () => {
+    const now = Date.now();
+    const mk = (i: number): SubscriptionRecord => ({
+      kind: 'web',
+      webPush: { endpoint: `https://shorten-host.example.org/d-${i}`, keys: { p256dh: 'p', auth: 'a' } },
+      verificationCode: null,
+      createdAt: 0,
+      lastPushAt: now - 1000,
+    });
+    for (let i = 0; i < 20; i++) {
+      forwardPolicy.note(mk(i), { ok: false, status: 429, unregistered: false, retryAfterSeconds: 120 }, `198.51.100.${i}`, now);
+    }
+    forwardPolicy.note(mk(20), { ok: false, status: 429, unregistered: false, retryAfterSeconds: 2 }, '198.51.100.20', now);
+    const held = forwardPolicy.hold('shorten-bystander', mk(99), now + 5_000);
+    assert.equal(held?.reason, 'push-service-throttle');
+    assert.ok((held?.retryAfterSeconds ?? 0) >= 110, `hold shrunk to ${held?.retryAfterSeconds}s`);
+  });
+
+  it('ignores Retry-After on delivered or unregistered responses', () => {
+    const now = Date.now();
+    const rec: SubscriptionRecord = {
+      kind: 'web',
+      webPush: { endpoint: 'https://ok-retry.example.org/d-1', keys: { p256dh: 'p', auth: 'a' } },
+      verificationCode: null,
+      createdAt: 0,
+      lastPushAt: now - 1000,
+    };
+    forwardPolicy.note(rec, { ok: true, status: 201, unregistered: false, retryAfterSeconds: 60 }, '198.51.100.1', now);
+    assert.equal(forwardPolicy.hold('ok-retry-1', rec, now + 1000), null);
+    forwardPolicy.note(rec, { ok: false, status: 410, unregistered: true, retryAfterSeconds: 60 }, '198.51.100.1', now);
+    assert.equal(forwardPolicy.hold('ok-retry-2', rec, now + 1000), null);
   });
 });

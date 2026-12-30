@@ -632,24 +632,49 @@ class SubscriptionStore {
     await this.ensureLoaded();
     return this.serial(async (): Promise<PutResult> => {
       const address = options.address ?? null;
-      const current = this.records.get(id);
+      const existing = this.records.get(id);
+      const expired = existing !== undefined && this.isExpired(existing);
+      const current = expired ? undefined : existing;
       if (current) {
         if (!mayUse(current, record.secretHash ?? null)) return { stored: false, reason: 'not-owner' };
         if (current.secretHash === undefined && record.secretHash !== undefined) return { stored: false, reason: 'taken' };
       }
+      const now = Date.now();
       let victim: string | null = null;
       if (!current) {
-        if (address && (this.perAddress.get(address) ?? 0) >= (options.perAddress ?? Infinity)) {
-          return { stored: false, reason: 'address-full' };
+        const sameOrigin = existing !== undefined && this.origins.get(id) === address;
+        if (address && !sameOrigin && (this.perAddress.get(address) ?? 0) >= (options.perAddress ?? Infinity)) {
+          victim = this.expiredFromAddress(address, now);
+          if (victim === null) return { stored: false, reason: 'address-full' };
         }
-        if (this.records.size >= (options.limit ?? Infinity)) {
-          victim = this.givesWay(Date.now());
+        if (victim === null && !expired && this.records.size >= (options.limit ?? Infinity)) {
+          victim = this.givesWay(now);
           if (victim === null) return { stored: false, reason: 'full' };
         }
       }
-      await this.append(id, record);
-      this.records.set(id, record);
-      this.order(id, record, false);
+      // Carry over liveness timestamps inside the write queue so a registration
+      // racing a push delivery or verification poll cannot wipe them back out.
+      const next: SubscriptionRecord = current
+        ? {
+            ...record,
+            createdAt: Math.min(current.createdAt, record.createdAt),
+            lastPushAt:
+              current.lastPushAt != null && record.lastPushAt != null
+                ? Math.max(current.lastPushAt, record.lastPushAt)
+                : (current.lastPushAt ?? record.lastPushAt),
+            ...(current.codeCollectedAt != null || record.codeCollectedAt != null
+              ? {
+                  codeCollectedAt:
+                    current.codeCollectedAt != null && record.codeCollectedAt != null
+                      ? Math.min(current.codeCollectedAt, record.codeCollectedAt)
+                      : (current.codeCollectedAt ?? record.codeCollectedAt),
+                }
+              : {}),
+          }
+        : record;
+      await this.append(id, next);
+      this.records.set(id, next);
+      this.order(id, next, false);
       this.setOrigin(id, address);
       let evicted: { id: string; record: SubscriptionRecord } | undefined;
       if (victim !== null) {
@@ -866,11 +891,28 @@ class SubscriptionStore {
     this.setOrigin(id, null);
   }
 
+  private expiredFromAddress(address: string, now: number): string | null {
+    for (const [id, origin] of this.origins) {
+      if (origin !== address) continue;
+      const record = this.records.get(id);
+      if (record && this.isExpired(record, now)) return id;
+    }
+    return null;
+  }
+
   // The record a new device takes the place of in a full store, or null: see
-  // SETUP_GRACE_MS. The first of each order is the only candidate there. While
-  // the first record without a collected code is in its first minutes, every
-  // other one is too, and no record with a code goes before them.
+  // SETUP_GRACE_MS. An already-expired record gives way first even before the
+  // hourly sweep runs. Otherwise the first of each order is the only candidate
+  // there. While the first record without a collected code is in its first
+  // minutes, every other one is too, and no record with a code goes before them.
   private givesWay(now: number): string | null {
+    for (const map of [this.unconfirmed, this.confirmed, this.delivered]) {
+      const head = map.keys().next();
+      if (!head.done) {
+        const record = this.records.get(head.value);
+        if (record && this.isExpired(record, now)) return head.value;
+      }
+    }
     const unconfirmed = this.unconfirmed.keys().next();
     const neverDelivered = unconfirmed.done ? this.confirmed.keys().next() : unconfirmed;
     if (!neverDelivered.done) {
@@ -913,12 +955,12 @@ class SubscriptionStore {
     if (record && recordBytes(record) > MAX_RECORD_BYTES) throw new Error('the record is larger than a record may be');
     await this.checkLock();
     if (this.journalBytes === 0 && !this.snapshotNumbered) {
-      if (Date.now() < this.foldRetryAt) {
+      if (performance.now() < this.foldRetryAt) {
         storeWriteFailures.inc();
         throw new Error('the first snapshot could not be written; it is tried again a minute after the last try');
       }
       await this.fold().catch((error: unknown) => {
-        this.foldRetryAt = Date.now() + FOLD_RETRY_MS;
+        this.foldRetryAt = performance.now() + FOLD_RETRY_MS;
         throw error;
       });
     }
@@ -960,9 +1002,9 @@ class SubscriptionStore {
   // change is on disk in the journal already, so a snapshot that fails costs
   // nothing but a later try.
   private async foldIfDue(): Promise<void> {
-    if (this.journalBytes <= Math.max(this.snapshotBytes, MIN_FOLD_BYTES) || Date.now() < this.foldRetryAt) return;
+    if (this.journalBytes <= Math.max(this.snapshotBytes, MIN_FOLD_BYTES) || performance.now() < this.foldRetryAt) return;
     await this.fold().catch(() => {
-      this.foldRetryAt = Date.now() + FOLD_RETRY_MS;
+      this.foldRetryAt = performance.now() + FOLD_RETRY_MS;
     });
   }
 

@@ -34,6 +34,10 @@ export interface ApnsConfig {
 
 let configPromise: Promise<ApnsConfig | null> | null = null;
 let cachedJwt: { token: string; issuedAt: number } | null = null;
+// Apple refuses a provider that sends new tokens more often than every 20 minutes.
+// A clock that is wrong for good would otherwise mean a new one with every push.
+const RESIGN_MIN_MS = 20 * 60_000;
+let resignedAt = -Infinity;
 const sessions = new Map<string, http2.ClientHttp2Session>();
 
 async function loadConfig(): Promise<ApnsConfig | null> {
@@ -65,6 +69,7 @@ export function getApnsConfig(): Promise<ApnsConfig | null> {
 export function resetApnsState(config?: ApnsConfig | null): void {
   configPromise = config === undefined ? null : Promise.resolve(config);
   cachedJwt = null;
+  resignedAt = -Infinity;
   for (const session of sessions.values()) session.close();
   sessions.clear();
 }
@@ -74,7 +79,9 @@ function base64url(input: Buffer | string): string {
 }
 
 export function apnsJwt(config: ApnsConfig, now = Date.now()): string {
-  if (cachedJwt && now - cachedJwt.issuedAt < JWT_LIFETIME_MS) return cachedJwt.token;
+  if (cachedJwt && now >= cachedJwt.issuedAt && now - cachedJwt.issuedAt < JWT_LIFETIME_MS) {
+    return cachedJwt.token;
+  }
   const header = base64url(JSON.stringify({ alg: 'ES256', kid: config.keyId }));
   const claims = base64url(JSON.stringify({ iss: config.teamId, iat: Math.floor(now / 1000) }));
   const signature = crypto.sign('sha256', Buffer.from(`${header}.${claims}`), {
@@ -149,24 +156,21 @@ function sessionFor(origin: string): http2.ClientHttp2Session {
   return session;
 }
 
-export async function sendApnsPush(
+function sendOnce(
+  origin: string,
+  config: ApnsConfig,
   record: ApnsSubscriptionRecord,
-  payload: ForwardPayload,
+  body: string,
+  jwt: string,
+  timeoutMs: number,
   collapseId?: string,
 ): Promise<SendResult> {
-  const config = await getApnsConfig();
-  if (!config) {
-    return { ok: false, status: 0, unregistered: false, reason: 'APNs not configured on this relay' };
-  }
-  // APNS_ORIGIN points every push at another server (tests, a local mock).
-  const origin = process.env.APNS_ORIGIN || HOSTS[record.environment];
-  const body = JSON.stringify(apnsPayload(payload));
   const session = sessionFor(origin);
   return new Promise<SendResult>((resolve, reject) => {
     const req = session.request({
       ':method': 'POST',
       ':path': `/3/device/${record.deviceToken}`,
-      authorization: `bearer ${apnsJwt(config)}`,
+      authorization: `bearer ${jwt}`,
       'apns-topic': config.topic,
       'apns-push-type': 'alert',
       'apns-priority': '10',
@@ -185,7 +189,7 @@ export async function sendApnsPush(
     const deadline = setTimeout(() => {
       req.close(http2.constants.NGHTTP2_CANCEL);
       session.destroy();
-    }, forwardTimeoutMs());
+    }, timeoutMs);
     req.on('close', () => clearTimeout(deadline));
     req.on('response', (headers) => {
       status = Number(headers[':status'] ?? 0);
@@ -209,4 +213,32 @@ export async function sendApnsPush(
     req.on('error', reject);
     req.end(body);
   });
+}
+
+export async function sendApnsPush(
+  record: ApnsSubscriptionRecord,
+  payload: ForwardPayload,
+  collapseId?: string,
+): Promise<SendResult> {
+  const config = await getApnsConfig();
+  if (!config) {
+    return { ok: false, status: 0, unregistered: false, reason: 'APNs not configured on this relay' };
+  }
+  // APNS_ORIGIN points every push at another server (tests, a local mock).
+  const origin = process.env.APNS_ORIGIN || HOSTS[record.environment];
+  const body = JSON.stringify(apnsPayload(payload));
+  const deadlineAt = performance.now() + forwardTimeoutMs();
+  const prior = cachedJwt?.token;
+  const jwt = apnsJwt(config);
+  const reused = prior !== undefined && prior === jwt;
+  const result = await sendOnce(origin, config, record, body, jwt, Math.max(1, deadlineAt - performance.now()), collapseId);
+  if (result.status !== 403 || result.reason !== 'ExpiredProviderToken' || !reused) return result;
+  // The first push to hear of it signs a new token, the others go out with that one.
+  if (cachedJwt?.token === jwt) {
+    if (performance.now() - resignedAt < RESIGN_MIN_MS) return result;
+    resignedAt = performance.now();
+    cachedJwt = null;
+  }
+  const remaining = deadlineAt - performance.now();
+  return remaining > 0 ? sendOnce(origin, config, record, body, apnsJwt(config), remaining, collapseId) : result;
 }
