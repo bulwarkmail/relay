@@ -46,3 +46,43 @@ describe('a verification code that arrives while the record is being written', (
     assert.ok(current.lastPushAt);
   });
 });
+
+describe('a re-registration racing a push or verification poll', () => {
+  it('keeps lastPushAt and codeCollectedAt set while the registration was queued', async () => {
+    const id = 'racelive1';
+    const createdAt = Date.now() - 2 * 60 * 60 * 1000;
+    const initial = {
+      kind: 'up' as const,
+      endpoint: 'https://push.example.org/old',
+      keys: null,
+      verificationCode: 'vcode',
+      createdAt,
+      lastPushAt: null,
+      lastRegisteredAt: createdAt,
+    };
+    await subscriptionStore.put(id, initial);
+    const current = (await subscriptionStore.get(id))!;
+    const pushedAt = Date.now();
+    const collectedAt = Date.now() - 1000;
+    const updating = subscriptionStore.updateIfCurrent(id, current, (next) => {
+      next.lastPushAt = pushedAt;
+      next.codeCollectedAt = collectedAt;
+      return true;
+    });
+    const registering = subscriptionStore.put(id, {
+      kind: 'up',
+      endpoint: 'https://push.example.org/new',
+      keys: null,
+      verificationCode: null,
+      createdAt: Date.now(),
+      lastPushAt: null,
+      lastRegisteredAt: Date.now(),
+    });
+    await Promise.all([updating, registering]);
+    const stored = (await subscriptionStore.get(id))!;
+    assert.equal(stored.endpoint, 'https://push.example.org/new');
+    assert.equal(stored.createdAt, createdAt);
+    assert.equal(stored.lastPushAt, pushedAt);
+    assert.equal(stored.codeCollectedAt, collectedAt);
+  });
+});

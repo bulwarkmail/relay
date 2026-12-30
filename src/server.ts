@@ -286,15 +286,14 @@ function queryPushKey(query: URLSearchParams): string | null {
   return values.length === 1 && isValidPushKey(values[0]) ? secretHashOf(values[0]) : null;
 }
 
-// What a new registration keeps from the record it replaces. A backoff the push
-// service asked for stays with the endpoint: see forward-policy.ts.
-function carriedOver(existing: SubscriptionRecord | null) {
+// Initial timestamps for a registration. When the id already exists, store.put
+// merges createdAt, lastPushAt and codeCollectedAt inside its write queue.
+function freshTimestamps() {
   const now = Date.now();
   return {
-    createdAt: existing?.createdAt ?? now,
-    lastPushAt: existing?.lastPushAt ?? null,
+    createdAt: now,
+    lastPushAt: null,
     lastRegisteredAt: now,
-    ...(existing?.codeCollectedAt ? { codeCollectedAt: existing.codeCollectedAt } : {}),
   };
 }
 
@@ -328,7 +327,6 @@ async function handleRegister(
   const owner = registeredSecret(res, subscriptionId, secret);
   if (owner === null) return;
 
-  const existing = await subscriptionStore.get(subscriptionId);
   const record: FcmSubscriptionRecord = {
     kind: 'fcm',
     fcmToken,
@@ -339,7 +337,7 @@ async function handleRegister(
     // every fresh subscription, so dropping the old code is safe - the warm
     // path (existing JMAP sub still alive) skips polling entirely.
     verificationCode: null,
-    ...carriedOver(existing),
+    ...freshTimestamps(),
     accountLabel: label,
     ...owner,
   };
@@ -381,14 +379,13 @@ async function handleRegisterApns(
   const owner = registeredSecret(res, subscriptionId, secret);
   if (owner === null) return;
 
-  const existing = await subscriptionStore.get(subscriptionId);
   const record: ApnsSubscriptionRecord = {
     kind: 'apns',
     deviceToken: deviceToken.toLowerCase(),
     environment,
     // See handleRegister for why we always reset this.
     verificationCode: null,
-    ...carriedOver(existing),
+    ...freshTimestamps(),
     accountLabel: label,
     ...owner,
   };
@@ -433,13 +430,12 @@ async function handleRegisterWeb(
   const owner = registeredSecret(res, subscriptionId, secret);
   if (owner === null) return;
 
-  const existing = await subscriptionStore.get(subscriptionId);
   const record: WebSubscriptionRecord = {
     kind: 'web',
     webPush,
     // See handleRegister for why we always reset this.
     verificationCode: null,
-    ...carriedOver(existing),
+    ...freshTimestamps(),
     accountLabel: label,
     ...owner,
   };
@@ -487,14 +483,13 @@ async function handleRegisterUnifiedPush(
   const owner = registeredSecret(res, subscriptionId, secret);
   if (owner === null) return;
 
-  const existing = await subscriptionStore.get(subscriptionId);
   const record: UnifiedPushSubscriptionRecord = {
     kind: 'up',
     endpoint: target,
     keys: webPushKeys,
     // See handleRegister for why we always reset this.
     verificationCode: null,
-    ...carriedOver(existing),
+    ...freshTimestamps(),
     accountLabel: label,
     ...owner,
   };

@@ -632,24 +632,47 @@ class SubscriptionStore {
     await this.ensureLoaded();
     return this.serial(async (): Promise<PutResult> => {
       const address = options.address ?? null;
-      const current = this.records.get(id);
+      const existing = this.records.get(id);
+      const expired = existing !== undefined && this.isExpired(existing);
+      const current = expired ? undefined : existing;
       if (current) {
         if (!mayUse(current, record.secretHash ?? null)) return { stored: false, reason: 'not-owner' };
         if (current.secretHash === undefined && record.secretHash !== undefined) return { stored: false, reason: 'taken' };
       }
       let victim: string | null = null;
       if (!current) {
-        if (address && (this.perAddress.get(address) ?? 0) >= (options.perAddress ?? Infinity)) {
+        const sameOrigin = existing !== undefined && this.origins.get(id) === address;
+        if (address && !sameOrigin && (this.perAddress.get(address) ?? 0) >= (options.perAddress ?? Infinity)) {
           return { stored: false, reason: 'address-full' };
         }
-        if (this.records.size >= (options.limit ?? Infinity)) {
+        if (!expired && this.records.size >= (options.limit ?? Infinity)) {
           victim = this.givesWay(Date.now());
           if (victim === null) return { stored: false, reason: 'full' };
         }
       }
-      await this.append(id, record);
-      this.records.set(id, record);
-      this.order(id, record, false);
+      // Carry over liveness timestamps inside the write queue so a registration
+      // racing a push delivery or verification poll cannot wipe them back out.
+      const next: SubscriptionRecord = current
+        ? {
+            ...record,
+            createdAt: Math.min(current.createdAt, record.createdAt),
+            lastPushAt:
+              current.lastPushAt != null && record.lastPushAt != null
+                ? Math.max(current.lastPushAt, record.lastPushAt)
+                : (current.lastPushAt ?? record.lastPushAt),
+            ...(current.codeCollectedAt != null || record.codeCollectedAt != null
+              ? {
+                  codeCollectedAt:
+                    current.codeCollectedAt != null && record.codeCollectedAt != null
+                      ? Math.min(current.codeCollectedAt, record.codeCollectedAt)
+                      : (current.codeCollectedAt ?? record.codeCollectedAt),
+                }
+              : {}),
+          }
+        : record;
+      await this.append(id, next);
+      this.records.set(id, next);
+      this.order(id, next, false);
       this.setOrigin(id, address);
       let evicted: { id: string; record: SubscriptionRecord } | undefined;
       if (victim !== null) {
