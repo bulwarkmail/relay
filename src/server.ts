@@ -641,7 +641,7 @@ async function handleJmap(
     return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
   if (encrypted) {
-    const wait = decryptFailureWait(req);
+    const wait = decryptFailureWait(req, id);
     if (wait !== null) {
       res.setHeader('retry-after', String(wait));
       return sendJson(res, 429, { error: 'Too many invalid encrypted pushes' });
@@ -663,7 +663,7 @@ async function handleJmap(
     if (!isValidStoredJmapKeys(record.jmapKeys)) {
       return sendJson(res, 400, { error: 'Invalid JMAP push body' });
     }
-    const wait = decryptFailureWait(req);
+    const wait = decryptFailureWait(req, id);
     if (wait !== null) {
       res.setHeader('retry-after', String(wait));
       return sendJson(res, 429, { error: 'Too many invalid encrypted pushes' });
@@ -675,7 +675,7 @@ async function handleJmap(
         throw new PayloadTooLargeError('Payload too large');
       }
       if (error instanceof DecryptError) {
-        if (error.afterCrypto) noteDecryptFailure(req);
+        if (error.afterCrypto) noteDecryptFailure(req, id);
         return sendJson(res, 400, { error: 'Invalid JMAP push body' });
       }
       throw error;
@@ -684,14 +684,14 @@ async function handleJmap(
 
   const body = parseJsonBuffer(plainBody) as JmapPushBody | null | undefined;
   if (!body || typeof body !== 'object' || typeof body['@type'] !== 'string') {
-    if (encrypted) noteDecryptFailure(req);
+    if (encrypted) noteDecryptFailure(req, id);
     return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
 
   if (body['@type'] === 'PushVerification') {
     const code: unknown = body.verificationCode;
     if (!isValidVerificationCode(code)) {
-      if (encrypted) noteDecryptFailure(req);
+      if (encrypted) noteDecryptFailure(req, id);
       return sendJson(res, 400, { error: 'Invalid verification code' });
     }
     pushesReceived.inc({ type: 'PushVerification' });
@@ -774,7 +774,7 @@ async function handleJmap(
     return sendJson(res, isTemporaryFailure(result) ? 503 : 200, { ok: result.ok });
   }
 
-  if (encrypted) noteDecryptFailure(req);
+  if (encrypted) noteDecryptFailure(req, id);
   return sendJson(res, 400, { error: 'Unsupported JMAP push type' });
 }
 

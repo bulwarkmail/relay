@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import webpush from 'web-push';
+import { TokenBuckets } from './client-limit.js';
 import {
   DecryptError,
   PlaintextTooLargeError,
@@ -450,6 +451,42 @@ describe('encrypted JMAP pushes on /api/push/jmap/:id', () => {
       for (let i = 0; i < 5; i++) {
         assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, wrongKey)).status, 400);
       }
+    } finally {
+      await own.stop();
+    }
+  });
+
+  it('one subscriber with wrong keys does not stop another at the same mail server', async () => {
+    const own = await startRelay({ env: { TRUST_PROXY: '1' } });
+    try {
+      const reg = async (p: string) => {
+        const id = newId();
+        const r = await postJson(own.base, '/api/push/register/unifiedpush', {
+          subscriptionId: id,
+          endpoint: service.url(p),
+          keys: makeDevice().keys,
+        });
+        return { id, k: r.body.jmapKeys as PublicJmapKeys };
+      };
+      const mallory = await reg('/shared-mallory');
+      const alice = await reg('/shared-alice');
+      const wrong = publicJmapKeys(generateJmapKeys());
+      const bad = encryptWebPush(Buffer.from(JSON.stringify(pushVerification('x'))), wrong);
+      const codes: number[] = [];
+      for (let i = 0; i < 31; i++) {
+        codes.push((await postEncrypted(own.base, `/api/push/jmap/${mallory.id}`, bad, 'aes128gcm', '203.0.113.9')).status);
+      }
+      assert.deepEqual(codes.slice(-2), [400, 429]);
+      const good = encryptWebPush(Buffer.from(JSON.stringify(stateChange({ a: { EmailDelivery: 's1' } }))), alice.k);
+      const r = await postEncrypted(own.base, `/api/push/jmap/${alice.id}`, good, 'aes128gcm', '203.0.113.9');
+      assert.equal(r.status, 200);
+      assert.equal(service.to('/shared-alice').length, 1);
+
+      // Bounded TokenBuckets drops oldest entries once full.
+      const bounded = new TokenBuckets(() => 2, () => 60_000, 3);
+      for (let i = 0; i < 6; i++) bounded.take(`k${i}`, 1000);
+      assert.equal(bounded.size, 3);
+      assert.equal(bounded.wait('k0', 1000), null);
     } finally {
       await own.stop();
     }
