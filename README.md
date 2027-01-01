@@ -32,7 +32,7 @@ label a client registered with, and timing.
 | `DELETE` | `/api/push/register/:id` | Tear down mapping (logout / uninstall) |
 | `GET` | `/api/push/verify/:id` | Poll for the JMAP `PushVerification` code. It stays readable until the next registration replaces it |
 | `GET` | `/api/push/active/:id` | Liveness probe. `{ active: true }` once the subscription has forwarded a push or its client picked up the verification code, and for 10 minutes after registering. `404` if unknown. Clients use it to reap dead leftover subscriptions without touching live ones |
-| `POST` | `/api/push/jmap/:id` | JMAP server posts `PushVerification`, `StateChange` or `EmailPush` (draft-ietf-jmap-emailpush) here, and the relay dispatches to the transport of the stored record. For `EmailPush` only the message ids are forwarded, never any other property the server included |
+| `POST` | `/api/push/jmap/:id` | JMAP server posts `PushVerification`, `StateChange` or `EmailPush` (draft-ietf-jmap-emailpush) here, either as plain JSON or encrypted with `Content-Encoding: aes128gcm` (RFC 8291) using the registration's `jmapKeys`, and the relay dispatches to the transport of the stored record. For `EmailPush` only the message ids are forwarded, never any other property the server included |
 | `GET` | `/api/push/vapid-public-key` | Returns the relay's VAPID public key so browsers can subscribe |
 | `GET` | `/api/health` | Liveness probe. Answers `{ ok: true }` and nothing else; how many records there are is in `/metrics` |
 | `GET` | `/metrics` | Prometheus metrics, off by default. With `METRICS_TOKEN` set it wants `Authorization: Bearer <token>` and answers `401` without it; unset, it answers `404` |
@@ -61,9 +61,12 @@ A client can bind its record to a secret instead:
   other shape answers `400` and stores nothing. The secret is bound when the id is
   first registered, and only to an id of 40 characters or more (32 random bytes in
   base64url again); the released clients' ids are 32 hex digits and never take
-  one. A registration that brought a secret answers `{ "ok": true, "owned": true }`.
-  An older relay ignores the field and answers `{ "ok": true }`, which tells a
-  client its record there has no secret. A browser should then not send the
+  one. A registration answers `{ "ok": true, "jmapKeys": { "p256dh": "...", "auth": "..." } }`
+  (with `"owned": true` when it brought a secret), handing out the public half of
+  the relay's RFC 8291 decryption key pair for mail servers that require encrypted
+  push subscriptions (RFC 8620). An older relay ignores the `secret` field and answers
+  `{ "ok": true }`, which tells a client its record there has no secret and that the
+  relay cannot decrypt `aes128gcm` pushes. A browser should then not send the
   `Authorization` header to that relay, since an older relay's CORS answer doesn't
   allow it and the browser would block the request.
 - **Afterwards.** A registration for that id needs the same `secret` in its body,
@@ -238,8 +241,18 @@ Per `subscriptionId`: an FCM token (Android app), an APNs device token (iOS
 app), a Web Push subscription (`endpoint` + `p256dh`/`auth` keys for the PWA), or
 a UnifiedPush endpoint (Android app without Google Play services), the
 verification code, an optional free-form `accountLabel` (max 120 chars), the
-SHA-256 of the record's secret and of its push key if it has one, and timestamps. No server URL, no
-mail content.
+SHA-256 of the record's secret and of its push key if it has one, the relay's
+own RFC 8291 decryption key pair (`jmapKeys`: the 32-byte P-256 private scalar
+`d` and 16-byte `auth` secret, base64url) for encrypted pushes from the mail
+server, and timestamps. No server URL, no mail content.
+
+The relay generates `jmapKeys` when a record is first stored (or when a record
+loaded from an older store registers again) and keeps the same key across
+re-registrations of that `subscriptionId`, including transport changes, so
+existing encrypted JMAP `PushSubscription`s remain readable. Only the public
+half (`p256dh`, derived from `d`, and `auth`) is returned in the registration
+answer; `d` never leaves the relay. A registration gets a fresh key only after
+its record is deleted, expires or is evicted and is registered anew.
 
 Nothing else a client sends is kept. The endpoint is stored as the URL parser
 writes it, up to 2,048 characters, and is refused (`400`) with a control
@@ -373,7 +386,7 @@ the relay started; it is kept in memory only, never in the store, so after a
 restart a record counts for no address until its client registers again.
 
 How large the store can get: 50,000 records of the largest kind the relay takes
-(every field at its limit, the two hashes included) are 195 MB on disk. The
+(every field at its limit, the two hashes and `jmapKeys` included) are about 200 MB on disk. The
 snapshot is read a line at a time, and a start that also folds a journal into it
 peaks at about 215 MB of heap and 340 MB resident (measured with Node 22 on Linux,
 `--max-old-space-size=256`, which gives V8 304 MB in all). That start is the peak:
@@ -572,7 +585,10 @@ A relay from before record ownership (see [Record ownership](#record-ownership))
 keeps a record's secret while it doesn't touch the record, but writes the record
 without it at that client's next registration. Back on this version, such a
 record has no secret any more, and its client's next registration with the secret
-answers `409`; the client then registers a new id, as for any `409`.
+answers `409`; the client then registers a new id, as for any `409`. The same
+holds for `jmapKeys`: an older relay loads and keeps records that carry
+`jmapKeys` untouched, drops `jmapKeys` if the client re-registers while
+downgraded, and cannot decrypt `aes128gcm` pushes while running.
 
 ## Environment
 

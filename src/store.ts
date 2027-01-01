@@ -4,6 +4,7 @@ import { readFile, open, mkdir, rename, unlink, chmod, readdir, stat, truncate, 
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { generateJmapKeys, isValidStoredJmapKeys } from './jmap-crypto.js';
 import { logger } from './logger.js';
 import { storeWriteFailures } from './metrics.js';
 import type { SubscriptionRecord } from './types.js';
@@ -186,7 +187,7 @@ interface Snapshot {
 }
 
 export type PutResult =
-  | { stored: true; evicted?: { id: string; record: SubscriptionRecord } }
+  | { stored: true; record: SubscriptionRecord; evicted?: { id: string; record: SubscriptionRecord } }
   | { stored: false; reason: 'full' | 'address-full' | 'not-owner' | 'taken' };
 
 /**
@@ -652,11 +653,18 @@ class SubscriptionStore {
           if (victim === null) return { stored: false, reason: 'full' };
         }
       }
-      // Carry over liveness timestamps inside the write queue so a registration
-      // racing a push delivery or verification poll cannot wipe them back out.
+      // Carry over liveness timestamps and the JMAP decryption key inside the
+      // write queue so a re-registration keeps existing encrypted subscriptions
+      // readable and cannot race a push delivery or verification poll.
+      const jmapKeys = current && isValidStoredJmapKeys(current.jmapKeys)
+        ? current.jmapKeys
+        : isValidStoredJmapKeys(record.jmapKeys)
+          ? record.jmapKeys
+          : generateJmapKeys();
       const next: SubscriptionRecord = current
         ? {
             ...record,
+            jmapKeys,
             createdAt: Math.min(current.createdAt, record.createdAt),
             lastPushAt:
               current.lastPushAt != null && record.lastPushAt != null
@@ -671,7 +679,7 @@ class SubscriptionStore {
                 }
               : {}),
           }
-        : record;
+        : { ...record, jmapKeys };
       await this.append(id, next);
       this.records.set(id, next);
       this.order(id, next, false);
@@ -689,7 +697,7 @@ class SubscriptionStore {
         }
       }
       await this.foldIfDue();
-      return evicted ? { stored: true, evicted } : { stored: true };
+      return evicted ? { stored: true, record: next, evicted } : { stored: true, record: next };
     });
   }
 

@@ -1,3 +1,5 @@
+import type { StoredJmapKeys } from './jmap-crypto.js';
+
 // Records exist in one of four flavours: FCM (Android app), APNs (iOS app),
 // Web Push (PWA in the browser) or UnifiedPush (Android app without Google
 // Play services).
@@ -27,6 +29,10 @@ interface BaseSubscriptionRecord {
   // The SHA-256 (base64url) of the push key that belongs to that secret (see
   // pushKeyOf in validation.ts): the only thing the push URL may carry.
   pushKeyHash?: string;
+  // Relay-owned RFC 8291 key pair (private scalar + auth secret) for decrypting
+  // encrypted JMAP pushes from the mail server to this relay. Kept across
+  // re-registrations of the same id; only the public half leaves the relay.
+  jmapKeys?: StoredJmapKeys;
 }
 
 export interface FcmSubscriptionRecord extends BaseSubscriptionRecord {

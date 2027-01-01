@@ -1,5 +1,13 @@
 import http from 'node:http';
 import { URL } from 'node:url';
+import {
+  DecryptError,
+  JMAP_KEYS_JSON_BYTES,
+  PlaintextTooLargeError,
+  decryptWebPush,
+  publicJmapKeys,
+  type PublicJmapKeys,
+} from './jmap-crypto.js';
 import { logger } from './logger.js';
 import { MAX_REGISTRATION_BYTES, mayPush, mayUse, recordBytes, subscriptionStore } from './store.js';
 import { isFcmConfigured, sendFcmPush } from './fcm.js';
@@ -106,7 +114,7 @@ const LANDING_HTML = `<!doctype html>
 
 class PayloadTooLargeError extends Error {}
 
-async function readJson(req: http.IncomingMessage): Promise<unknown> {
+async function readBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -126,18 +134,23 @@ async function readJson(req: http.IncomingMessage): Promise<unknown> {
     });
     req.on('end', () => {
       if (tooLarge) return;
-      if (chunks.length === 0) {
-        resolve(null);
-        return;
-      }
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        resolve(undefined);
-      }
+      resolve(chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total));
     });
     req.on('error', reject);
   });
+}
+
+function parseJsonBuffer(raw: Buffer): unknown {
+  if (raw.length === 0) return null;
+  try {
+    return JSON.parse(raw.toString('utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+async function readJson(req: http.IncomingMessage): Promise<unknown> {
+  return parseJsonBuffer(await readBody(req));
 }
 
 // The relay is meant to be reachable from any Bulwark deployment's browser
@@ -185,13 +198,14 @@ function countEnv(name: string, fallback: number): number {
 let fullLoggedAt = 0;
 let addressFullLoggedAt = 0;
 
-/** Stores a registration, or answers 507 when there is no room for it. Says whether it stored. */
-async function store(req: http.IncomingMessage, res: http.ServerResponse, id: string, record: SubscriptionRecord): Promise<boolean> {
+/** Stores a registration, or answers 507 when there is no room for it. Returns the public JMAP keys when stored, or null. */
+async function store(req: http.IncomingMessage, res: http.ServerResponse, id: string, record: SubscriptionRecord): Promise<PublicJmapKeys | null> {
   // Every field has a limit of its own, which keeps a registration under this;
-  // the store holds no record larger than MAX_RECORD_BYTES whatever comes in.
-  if (recordBytes(record) > MAX_REGISTRATION_BYTES) {
+  // account for the JMAP decryption keys store.put attaches.
+  const extra = record.jmapKeys ? 0 : JMAP_KEYS_JSON_BYTES;
+  if (recordBytes(record) + extra > MAX_REGISTRATION_BYTES) {
     sendJson(res, 400, { error: 'Registration too large' });
-    return false;
+    return null;
   }
   const limit = countEnv('PUSH_MAX_SUBSCRIPTIONS', DEFAULT_MAX_SUBSCRIPTIONS);
   const perAddress = countEnv('PUSH_MAX_SUBSCRIPTIONS_PER_ADDRESS', DEFAULT_MAX_SUBSCRIPTIONS_PER_ADDRESS);
@@ -201,15 +215,15 @@ async function store(req: http.IncomingMessage, res: http.ServerResponse, id: st
       subscriptionsUnregistered.inc({ reason: 'evicted', transport: result.evicted.record.kind });
       forwardPolicy.remove(result.evicted.id);
     }
-    return true;
+    return publicJmapKeys(result.record.jmapKeys!);
   }
   if (result.reason === 'not-owner') {
     sendJson(res, 403, { error: NOT_OWNER });
-    return false;
+    return null;
   }
   if (result.reason === 'taken') {
     sendJson(res, 409, { error: NO_SECRET_FOR_ID });
-    return false;
+    return null;
   }
   if (result.reason === 'address-full') {
     if (Date.now() - addressFullLoggedAt > 60_000) {
@@ -217,14 +231,14 @@ async function store(req: http.IncomingMessage, res: http.ServerResponse, id: st
       logger.warn('relay: a client address holds as many records as it may, its new devices are refused', { perAddress });
     }
     sendJson(res, 507, { error: 'Too many devices registered from this address' });
-    return false;
+    return null;
   }
   if (Date.now() - fullLoggedAt > 60_000) {
     fullLoggedAt = Date.now();
     logger.warn('relay: the store is full, new devices are refused', { limit });
   }
   sendJson(res, 507, { error: 'Relay is full' });
-  return false;
+  return null;
 }
 
 // A record registered with a secret belongs to whoever holds that secret: the
@@ -270,8 +284,8 @@ function registeredSecret(res: http.ServerResponse, id: string, value: unknown):
  * the same body, so a client can tell whether to send the secret later, which a
  * browser can only do to a relay whose CORS answer allows the header.
  */
-function registered(owner: Owner | undefined) {
-  return owner ? { ok: true, owned: true } : { ok: true };
+function registered(owner: Owner | undefined, jmapKeys: PublicJmapKeys) {
+  return owner ? { ok: true, owned: true, jmapKeys } : { ok: true, jmapKeys };
 }
 
 /** The hash of the secret in `Authorization: Bearer <secret>`, or null. */
@@ -341,9 +355,10 @@ async function handleRegister(
     accountLabel: label,
     ...owner,
   };
-  if (!(await store(req, res, subscriptionId, record))) return;
+  const jmapKeys = await store(req, res, subscriptionId, record);
+  if (!jmapKeys) return;
   subscriptionsRegistered.inc({ transport: 'fcm' });
-  return sendJson(res, 200, registered(owner));
+  return sendJson(res, 200, registered(owner, jmapKeys));
 }
 
 // The iOS app. Refused up front when the relay has no APNs key, as Web Push
@@ -389,9 +404,10 @@ async function handleRegisterApns(
     accountLabel: label,
     ...owner,
   };
-  if (!(await store(req, res, subscriptionId, record))) return;
+  const jmapKeys = await store(req, res, subscriptionId, record);
+  if (!jmapKeys) return;
   subscriptionsRegistered.inc({ transport: 'apns' });
-  return sendJson(res, 200, registered(owner));
+  return sendJson(res, 200, registered(owner, jmapKeys));
 }
 
 async function handleRegisterWeb(
@@ -439,9 +455,10 @@ async function handleRegisterWeb(
     accountLabel: label,
     ...owner,
   };
-  if (!(await store(req, res, subscriptionId, record))) return;
+  const jmapKeys = await store(req, res, subscriptionId, record);
+  if (!jmapKeys) return;
   subscriptionsRegistered.inc({ transport: 'web' });
-  return sendJson(res, 200, registered(owner));
+  return sendJson(res, 200, registered(owner, jmapKeys));
 }
 
 // UnifiedPush (mobile app without Google Play services). No VAPID gate like
@@ -493,9 +510,10 @@ async function handleRegisterUnifiedPush(
     accountLabel: label,
     ...owner,
   };
-  if (!(await store(req, res, subscriptionId, record))) return;
+  const jmapKeys = await store(req, res, subscriptionId, record);
+  if (!jmapKeys) return;
   subscriptionsRegistered.inc({ transport: 'up' });
-  return sendJson(res, 200, registered(owner));
+  return sendJson(res, 200, registered(owner, jmapKeys));
 }
 
 async function handleUnregister(
@@ -595,10 +613,17 @@ async function handleJmap(
     return sendJson(res, 403, { error: NO_PUSH_KEY });
   }
 
-  const body = (await readJson(req)) as JmapPushBody | null | undefined;
-  if (!body || typeof body !== 'object' || typeof body['@type'] !== 'string') {
+  const rawEncoding = req.headers['content-encoding'];
+  const encoding = typeof rawEncoding === 'string' ? rawEncoding.trim().toLowerCase() : '';
+  const encrypted = encoding === 'aes128gcm';
+  if (encoding !== '' && !encrypted) {
     return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
+  if (encrypted && !record.jmapKeys) {
+    return sendJson(res, 400, { error: 'Invalid JMAP push body' });
+  }
+
+  const rawBody = await readBody(req);
   // As it is now: a body can take its time, and a registration may have come in.
   record = await subscriptionStore.get(id);
   if (!record) {
@@ -606,6 +631,29 @@ async function handleJmap(
   }
   if (!mayPush(record, presented)) {
     return sendJson(res, 403, { error: NO_PUSH_KEY });
+  }
+
+  let plainBody = rawBody;
+  if (encrypted) {
+    if (!record.jmapKeys) {
+      return sendJson(res, 400, { error: 'Invalid JMAP push body' });
+    }
+    try {
+      plainBody = decryptWebPush(rawBody, record.jmapKeys, MAX_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof PlaintextTooLargeError) {
+        throw new PayloadTooLargeError('Payload too large');
+      }
+      if (error instanceof DecryptError) {
+        return sendJson(res, 400, { error: 'Invalid JMAP push body' });
+      }
+      throw error;
+    }
+  }
+
+  const body = parseJsonBuffer(plainBody) as JmapPushBody | null | undefined;
+  if (!body || typeof body !== 'object' || typeof body['@type'] !== 'string') {
+    return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
 
   if (body['@type'] === 'PushVerification') {

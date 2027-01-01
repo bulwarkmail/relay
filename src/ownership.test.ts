@@ -471,13 +471,25 @@ describe('the answer to a registration', () => {
       ['/api/push/register/apns', { subscriptionId: id, deviceToken: 'ab'.repeat(32), environment: 'production', ...(secret ? { secret } : {}) }],
     ] as const;
     const owned = longId();
+    let ownedKeys: unknown;
     for (const [route, body] of bodies(owned, SECRET)) {
-      // The first binds the record, the others replace it with the same secret.
-      assert.deepEqual((await postJson(relay.base, route, body)).body, { ok: true, owned: true }, route);
+      // The first binds the record, the others replace it with the same secret
+      // and keep the same JMAP decryption key.
+      const res = await postJson(relay.base, route, body);
+      assert.equal(res.body.ok, true, route);
+      assert.equal(res.body.owned, true, route);
+      assert.equal(typeof res.body.jmapKeys?.p256dh, 'string', route);
+      assert.equal(typeof res.body.jmapKeys?.auth, 'string', route);
+      if (ownedKeys) assert.deepEqual(res.body.jmapKeys, ownedKeys, route);
+      else ownedKeys = res.body.jmapKeys;
     }
     const plain = newId();
     for (const [route, body] of bodies(plain)) {
-      assert.deepEqual((await postJson(relay.base, route, body)).body, { ok: true }, route);
+      const res = await postJson(relay.base, route, body);
+      assert.equal(res.body.ok, true, route);
+      assert.equal(res.body.owned, undefined, route);
+      assert.equal(typeof res.body.jmapKeys?.p256dh, 'string', route);
+      assert.equal(typeof res.body.jmapKeys?.auth, 'string', route);
     }
     assert.equal((await del(owned, SECRET)).status, 200);
     assert.equal((await del(plain)).status, 200);
