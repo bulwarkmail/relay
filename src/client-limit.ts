@@ -199,6 +199,15 @@ const registrations = new TokenBuckets(
 );
 setInterval(() => registrations.prune(), 60_000).unref();
 
+// Failed encrypted JMAP pushes (after crypto), counted per sender address so an
+// outsider cannot stall another subscription's real pushes and a shared mail
+// server sending good pushes never spends a token.
+const decryptFailures = new TokenBuckets(
+  () => positiveEnv('PUSH_DECRYPT_FAIL_BURST', 30),
+  () => positiveEnv('PUSH_DECRYPT_FAIL_REFILL_MS', 2000),
+);
+setInterval(() => decryptFailures.prune(), 60_000).unref();
+
 let warnedShared = false;
 
 /** Spends one registration of the caller's address. Null when it may go ahead, otherwise the seconds to wait. */
@@ -212,4 +221,16 @@ export function takeRegistration(req: http.IncomingMessage): number | null {
     return null;
   }
   return registrations.take(key);
+}
+
+/** Seconds the sender's address must wait before another encrypted push may decrypt, or null. */
+export function decryptFailureWait(req: http.IncomingMessage): number | null {
+  const key = clientKey(req);
+  return key === null ? null : decryptFailures.wait(key);
+}
+
+/** Spends one token of the sender address's decrypt-failure budget. */
+export function noteDecryptFailure(req: http.IncomingMessage): void {
+  const key = clientKey(req);
+  if (key !== null) decryptFailures.take(key);
 }

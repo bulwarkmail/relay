@@ -17,8 +17,8 @@ import { getApnsConfig, sendApnsPush } from './apns.js';
 import { getVapidPublicKey, sendWebPush } from './webpush.js';
 import { sendUnifiedPush } from './unifiedpush.js';
 import { isForwardableBody, subOf, toForwardPayload } from './payload.js';
-import { apnsCollapseId, deliveryOptions, forwardPolicy, type DeliveryOptions, type Hold } from './forward-policy.js';
-import { clientKey, senderAddress, takeRegistration } from './client-limit.js';
+import { apnsCollapseId, deliveryOptions, forwardPolicy, type DeliveryOptions } from './forward-policy.js';
+import { clientKey, decryptFailureWait, noteDecryptFailure, senderAddress, takeRegistration } from './client-limit.js';
 import {
   classifyForward,
   failureReason,
@@ -611,15 +611,6 @@ async function handleActivePoll(
   return sendJson(res, 200, { active });
 }
 
-function sendHold(res: http.ServerResponse, id: string, record: SubscriptionRecord, hold: Hold): void {
-  pushesHeld.inc({ reason: hold.reason, transport: record.kind });
-  logger.info('relay: push held back', { subscription: logRef(id), transport: record.kind, ...hold });
-  res.setHeader('retry-after', String(hold.retryAfterSeconds));
-  // The relay's own limits answer 429; holds the push service asked for, 503.
-  const ours = hold.reason === 'rate-limit' || hold.reason === 'endpoint-rate-limit';
-  sendJson(res, ours ? 429 : 503, { ok: false, held: hold.reason });
-}
-
 async function handleJmap(
   req: http.IncomingMessage,
   id: string,
@@ -650,8 +641,11 @@ async function handleJmap(
     return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
   if (encrypted) {
-    const preHold = forwardPolicy.check(id, record);
-    if (preHold) return sendHold(res, id, record, preHold);
+    const wait = decryptFailureWait(req);
+    if (wait !== null) {
+      res.setHeader('retry-after', String(wait));
+      return sendJson(res, 429, { error: 'Too many invalid encrypted pushes' });
+    }
   }
 
   const rawBody = await readBody(req);
@@ -669,8 +663,11 @@ async function handleJmap(
     if (!isValidStoredJmapKeys(record.jmapKeys)) {
       return sendJson(res, 400, { error: 'Invalid JMAP push body' });
     }
-    const preHold = forwardPolicy.check(id, record);
-    if (preHold) return sendHold(res, id, record, preHold);
+    const wait = decryptFailureWait(req);
+    if (wait !== null) {
+      res.setHeader('retry-after', String(wait));
+      return sendJson(res, 429, { error: 'Too many invalid encrypted pushes' });
+    }
     try {
       plainBody = decryptWebPush(rawBody, record.jmapKeys, MAX_BODY_BYTES);
     } catch (error) {
@@ -678,7 +675,7 @@ async function handleJmap(
         throw new PayloadTooLargeError('Payload too large');
       }
       if (error instanceof DecryptError) {
-        if (error.afterCrypto) forwardPolicy.noteDecryptFailure(id);
+        if (error.afterCrypto) noteDecryptFailure(req);
         return sendJson(res, 400, { error: 'Invalid JMAP push body' });
       }
       throw error;
@@ -687,14 +684,14 @@ async function handleJmap(
 
   const body = parseJsonBuffer(plainBody) as JmapPushBody | null | undefined;
   if (!body || typeof body !== 'object' || typeof body['@type'] !== 'string') {
-    if (encrypted) forwardPolicy.noteDecryptFailure(id);
+    if (encrypted) noteDecryptFailure(req);
     return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
 
   if (body['@type'] === 'PushVerification') {
     const code: unknown = body.verificationCode;
     if (!isValidVerificationCode(code)) {
-      if (encrypted) forwardPolicy.noteDecryptFailure(id);
+      if (encrypted) noteDecryptFailure(req);
       return sendJson(res, 400, { error: 'Invalid verification code' });
     }
     pushesReceived.inc({ type: 'PushVerification' });
@@ -708,7 +705,14 @@ async function handleJmap(
   if (isForwardableBody(body)) {
     pushesReceived.inc({ type: body['@type'] });
     const hold = forwardPolicy.hold(id, record);
-    if (hold) return sendHold(res, id, record, hold);
+    if (hold) {
+      pushesHeld.inc({ reason: hold.reason, transport: record.kind });
+      logger.info('relay: push held back', { subscription: logRef(id), transport: record.kind, ...hold });
+      res.setHeader('retry-after', String(hold.retryAfterSeconds));
+      // The relay's own limits answer 429; holds the push service asked for, 503.
+      const ours = hold.reason === 'rate-limit' || hold.reason === 'endpoint-rate-limit';
+      return sendJson(res, ours ? 429 : 503, { ok: false, held: hold.reason });
+    }
     let result: SendResult;
     try {
       const payload = toForwardPayload(body, record.accountLabel, subOf(id));
@@ -770,7 +774,7 @@ async function handleJmap(
     return sendJson(res, isTemporaryFailure(result) ? 503 : 200, { ok: result.ok });
   }
 
-  if (encrypted) forwardPolicy.noteDecryptFailure(id);
+  if (encrypted) noteDecryptFailure(req);
   return sendJson(res, 400, { error: 'Unsupported JMAP push type' });
 }
 

@@ -221,19 +221,26 @@ describe('encrypted JMAP pushes on /api/push/jmap/:id', () => {
     await service.close();
   });
 
-  async function postEncrypted(base: string, pathname: string, body: Buffer, encoding = 'aes128gcm') {
+  async function postEncrypted(
+    base: string,
+    pathname: string,
+    body: Buffer,
+    encoding = 'aes128gcm',
+    forwardedFor?: string,
+  ) {
     const res = await fetch(base + pathname, {
       method: 'POST',
       headers: {
         'content-type': 'application/octet-stream',
         ...(encoding ? { 'content-encoding': encoding } : {}),
+        ...(forwardedFor ? { 'x-forwarded-for': forwardedFor } : {}),
       },
       body: new Uint8Array(body),
     });
     const text = await res.text();
     let parsed: any = text;
     try { parsed = JSON.parse(text); } catch { /* keep text */ }
-    return { status: res.status, body: parsed };
+    return { status: res.status, body: parsed, retryAfter: res.headers.get('retry-after') };
   }
 
   it('decrypts PushVerification, StateChange and EmailPush, keeps keys across re-registration, and leaves plain pushes working', async () => {
@@ -390,8 +397,16 @@ describe('encrypted JMAP pushes on /api/push/jmap/:id', () => {
     assert.ok(!logs.includes(jmapKeys.auth), 'auth secret appeared in logs');
   });
 
-  it('rate-limits failed encrypted pushes per subscription and checks holds before decrypting', async () => {
-    const own = await startRelay({ env: { PUSH_SUBSCRIPTION_BURST: '3', PUSH_SUBSCRIPTION_REFILL_MS: '60000' } });
+  it('rate-limits failed encrypted pushes per sender address without blocking real pushes or encrypted verification', async () => {
+    const own = await startRelay({
+      env: {
+        TRUST_PROXY: '1',
+        PUSH_DECRYPT_FAIL_BURST: '3',
+        PUSH_DECRYPT_FAIL_REFILL_MS: '60000',
+        PUSH_SUBSCRIPTION_BURST: '2',
+        PUSH_SUBSCRIPTION_REFILL_MS: '60000',
+      },
+    });
     try {
       const id = newId();
       const device = makeDevice();
@@ -401,37 +416,40 @@ describe('encrypted JMAP pushes on /api/push/jmap/:id', () => {
         keys: device.keys,
       });
       const jmapKeys = reg.body.jmapKeys as PublicJmapKeys;
-      // Valid aes128gcm encrypting non-JSON spaces (decrypts, then fails JSON parse).
       const spaces = encryptWebPush(Buffer.alloc(256, 0x20), jmapKeys, { recordSize: 4096 });
       const wrongKey = encryptWebPush(Buffer.from('{}', 'utf8'), publicJmapKeys(generateJmapKeys()), { recordSize: 4096 });
+      const goodPush = encryptWebPush(Buffer.from(JSON.stringify(stateChange({ a: { EmailDelivery: 's1' } })), 'utf8'), jmapKeys);
+      const goodVerify = encryptWebPush(Buffer.from(JSON.stringify(pushVerification('v-after-burst')), 'utf8'), jmapKeys);
 
-      // First 3 attempts spend the burst and answer 400.
-      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, spaces)).status, 400);
-      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, wrongKey)).status, 400);
-      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, spaces)).status, 400);
+      // Attacker at 203.0.113.50 exhausts its 3-token decrypt-failure burst.
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, spaces, 'aes128gcm', '203.0.113.50')).status, 400);
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, wrongKey, 'aes128gcm', '203.0.113.50')).status, 400);
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, spaces, 'aes128gcm', '203.0.113.50')).status, 400);
 
-      // 4th attempt is held with 429 before decrypting.
-      const held = await fetch(`${own.base}/api/push/jmap/${id}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/octet-stream', 'content-encoding': 'aes128gcm' },
-        body: new Uint8Array(spaces),
-      });
+      // 4th attempt from the same sender address (even with a forged prefix) is held with 429 before decrypting.
+      const held = await postEncrypted(own.base, `/api/push/jmap/${id}`, spaces, 'aes128gcm', '198.51.100.1, 203.0.113.50');
       assert.equal(held.status, 429);
-      assert.ok(Number(held.headers.get('retry-after')) >= 1);
+      assert.ok(Number(held.retryAfter) >= 1);
 
-      // A subscription already held from plain pushes also answers 429 on an encrypted push before decrypting.
-      const id2 = newId();
-      const reg2 = await postJson(own.base, '/api/push/register/unifiedpush', {
-        subscriptionId: id2,
-        endpoint: service.url('/enc-limit-plain'),
-        keys: device.keys,
-      });
-      const keys2 = reg2.body.jmapKeys as PublicJmapKeys;
-      for (let i = 0; i < 3; i++) {
-        assert.equal((await postJson(own.base, `/api/push/jmap/${id2}`, stateChange({ a: { EmailDelivery: `s${i}` } }))).status, 200);
+      // The real mail server at another address still delivers to the SAME subscription with zero penalty.
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, goodPush, 'aes128gcm', '198.51.100.99')).status, 200);
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, goodPush, 'aes128gcm', '198.51.100.99')).status, 200);
+
+      // Subscription's forwarding bucket (burst 2) is now empty -> 3rd StateChange gets 429,
+      // but an encrypted PushVerification still passes with 200 just like a plain PushVerification.
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, goodPush, 'aes128gcm', '198.51.100.99')).status, 429);
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, goodVerify, 'aes128gcm', '198.51.100.99')).status, 200);
+      assert.deepEqual((await getJson(own.base, `/api/push/verify/${id}`)).body, { verificationCode: 'v-after-burst' });
+
+      // Good pushes never spend the sender address's decrypt-failure budget (10 good verifications > burst 3).
+      for (let i = 0; i < 10; i++) {
+        assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, goodVerify, 'aes128gcm', '198.51.100.99')).status, 200);
       }
-      const encGood = encryptWebPush(Buffer.from(JSON.stringify(stateChange({ a: { EmailDelivery: 's9' } })), 'utf8'), keys2);
-      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id2}`, encGood)).status, 429);
+
+      // Without X-Forwarded-For (loopback/proxy peer), there is no shared per-address bucket.
+      for (let i = 0; i < 5; i++) {
+        assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, wrongKey)).status, 400);
+      }
     } finally {
       await own.stop();
     }
