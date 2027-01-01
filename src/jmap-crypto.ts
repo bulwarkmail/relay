@@ -1,9 +1,12 @@
 // RFC 8291 (Web Push encryption) over RFC 8188 (aes128gcm) for JMAP pushes
 // from a mail server to this relay. Uses Node's built-in crypto only.
-import { createDecipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto';
+// Per RFC 8291 section 4, a push message is a single aes128gcm record with
+// `rs` larger than the encrypted record; multi-record bodies are refused
+// before any crypto runs.
+import { createDecipheriv, createECDH, hkdfSync, randomBytes, type ECDH } from 'node:crypto';
 
 // Stored per registration: only the private scalar and auth secret go to disk;
-// the public key is derived from `d` when needed.
+// the public half is derived once and cached in memory with the record.
 export interface StoredJmapKeys {
   // Base64url (no padding) of the 32-byte P-256 private scalar.
   d: string;
@@ -32,15 +35,35 @@ const BASE64URL_16 = /^[A-Za-z0-9_-]{22}$/;
 const MIN_HEADER_BYTES = 21;
 // Minimum record size per RFC 8188 §2.1 (1-byte delimiter + 16-byte GCM tag + >= 1 byte).
 const MIN_RECORD_SIZE = 18;
-// Smallest valid final record: 1-byte padding delimiter + 16-byte GCM auth tag.
+// Smallest valid final record: 1-byte padding delimiter (0x02) + 16-byte GCM auth tag.
 const MIN_FINAL_RECORD_BYTES = 17;
 const GCM_TAG_BYTES = 16;
 const P256_PUBLIC_KEY_BYTES = 65;
 
+interface CachedKeyMaterial {
+  ecdh: ECDH;
+  pub: Buffer;
+}
+
+const keyCache = new WeakMap<StoredJmapKeys, CachedKeyMaterial>();
+
+function cachedKeyMaterial(stored: StoredJmapKeys): CachedKeyMaterial {
+  const hit = keyCache.get(stored);
+  if (hit) return hit;
+  const ecdh = createECDH('prime256v1');
+  ecdh.setPrivateKey(Buffer.from(stored.d, 'base64url'));
+  const pub = ecdh.getPublicKey();
+  const material = { ecdh, pub };
+  keyCache.set(stored, material);
+  return material;
+}
+
 export class DecryptError extends Error {
-  constructor(message = 'Invalid encrypted payload') {
+  readonly afterCrypto: boolean;
+  constructor(afterCrypto = false, message = 'Invalid encrypted payload') {
     super(message);
     this.name = 'DecryptError';
+    this.afterCrypto = afterCrypto;
   }
 }
 
@@ -58,10 +81,12 @@ export function generateJmapKeys(): StoredJmapKeys {
   const raw = ecdh.getPrivateKey();
   // Pad leading zeros so the scalar is always 32 bytes (43 base64url chars).
   const d = raw.length === 32 ? raw : Buffer.concat([Buffer.alloc(32 - raw.length), raw]);
-  return {
+  const stored: StoredJmapKeys = {
     d: d.toString('base64url'),
     auth: randomBytes(16).toString('base64url'),
   };
+  keyCache.set(stored, { ecdh, pub: ecdh.getPublicKey() });
+  return stored;
 }
 
 /** Check whether a stored value holds a well-formed P-256 scalar and 16-byte auth secret. */
@@ -73,81 +98,58 @@ export function isValidStoredJmapKeys(value: unknown): value is StoredJmapKeys {
 
 /** Derive the public half (`p256dh` + `auth`) to hand to the client. */
 export function publicJmapKeys(stored: StoredJmapKeys): PublicJmapKeys {
-  const ecdh = createECDH('prime256v1');
-  ecdh.setPrivateKey(Buffer.from(stored.d, 'base64url'));
   return {
-    p256dh: ecdh.getPublicKey().toString('base64url'),
+    p256dh: cachedKeyMaterial(stored).pub.toString('base64url'),
     auth: stored.auth,
   };
 }
 
 /**
- * Decrypt an RFC 8188 `aes128gcm` body. Supports single- and multi-record
- * payloads, validates record sizes, sequence nonces and padding delimiters,
- * and stops if the decrypted output exceeds `maxPlainBytes`.
+ * Decrypt a single-record RFC 8188 `aes128gcm` body (as required by RFC 8291 §4).
+ * Anything with `rs < 18`, fewer than 17 ciphertext bytes, or ciphertext longer
+ * than `rs` (multiple records or trailing data) fails before any crypto runs.
  */
 export function decryptAes128Gcm(
   body: Buffer,
   ikmForHeader: (keyId: Buffer) => Buffer,
   maxPlainBytes: number,
 ): Buffer {
-  if (body.length < MIN_HEADER_BYTES) throw new DecryptError();
+  if (body.length < MIN_HEADER_BYTES) throw new DecryptError(false);
   const salt = body.subarray(0, 16);
   const recordSize = body.readUInt32BE(16);
-  if (recordSize < MIN_RECORD_SIZE) throw new DecryptError();
+  if (recordSize < MIN_RECORD_SIZE) throw new DecryptError(false);
   const idLength = body.readUInt8(20);
   const headerLength = MIN_HEADER_BYTES + idLength;
-  if (body.length < headerLength + MIN_FINAL_RECORD_BYTES) throw new DecryptError();
-
   const ciphertext = body.subarray(headerLength);
-  const remainder = ciphertext.length % recordSize;
-  if (remainder > 0 && remainder < MIN_FINAL_RECORD_BYTES) throw new DecryptError();
+  if (ciphertext.length < MIN_FINAL_RECORD_BYTES || ciphertext.length > recordSize) {
+    throw new DecryptError(false);
+  }
 
   const keyId = body.subarray(MIN_HEADER_BYTES, headerLength);
   const ikm = ikmForHeader(keyId);
   const cek = Buffer.from(hkdfSync('sha256', ikm, salt, CEK_INFO, 16));
-  const baseNonce = Buffer.from(hkdfSync('sha256', ikm, salt, NONCE_INFO, 12));
+  const nonce = Buffer.from(hkdfSync('sha256', ikm, salt, NONCE_INFO, 12));
 
-  const recordCount = Math.ceil(ciphertext.length / recordSize);
-  const chunks: Buffer[] = [];
-  let totalPlain = 0;
-
-  for (let seq = 0; seq < recordCount; seq++) {
-    const start = seq * recordSize;
-    const end = Math.min(start + recordSize, ciphertext.length);
-    const record = ciphertext.subarray(start, end);
-    const isLast = seq === recordCount - 1;
-
-    // RFC 8188 §2.3: NONCE = baseNonce XOR SEQ (96-bit big-endian).
-    const nonce = Buffer.from(baseNonce);
-    nonce.writeUInt32BE((nonce.readUInt32BE(8) ^ seq) >>> 0, 8);
-
-    let plain: Buffer;
-    try {
-      const decipher = createDecipheriv('aes-128-gcm', cek, nonce);
-      decipher.setAuthTag(record.subarray(record.length - GCM_TAG_BYTES));
-      plain = Buffer.concat([
-        decipher.update(record.subarray(0, record.length - GCM_TAG_BYTES)),
-        decipher.final(),
-      ]);
-    } catch {
-      throw new DecryptError();
-    }
-
-    // RFC 8188 §2: strip trailing 0x00 padding; delimiter is 0x02 on the last
-    // record and 0x01 on every earlier record.
-    let delimiterIndex = plain.length - 1;
-    while (delimiterIndex >= 0 && plain[delimiterIndex] === 0) delimiterIndex--;
-    if (delimiterIndex < 0) throw new DecryptError();
-    if (plain[delimiterIndex] !== (isLast ? 2 : 1)) throw new DecryptError();
-
-    const data = plain.subarray(0, delimiterIndex);
-    totalPlain += data.length;
-    if (totalPlain > maxPlainBytes) throw new PlaintextTooLargeError();
-    chunks.push(data);
+  let plain: Buffer;
+  try {
+    const decipher = createDecipheriv('aes-128-gcm', cek, nonce);
+    decipher.setAuthTag(ciphertext.subarray(ciphertext.length - GCM_TAG_BYTES));
+    plain = Buffer.concat([
+      decipher.update(ciphertext.subarray(0, ciphertext.length - GCM_TAG_BYTES)),
+      decipher.final(),
+    ]);
+  } catch {
+    throw new DecryptError(true);
   }
 
-  return Buffer.concat(chunks, totalPlain);
+  // RFC 8291 §4 / RFC 8188 §2: strip trailing 0x00 padding; final delimiter MUST be 0x02.
+  let delimiterIndex = plain.length - 1;
+  while (delimiterIndex >= 0 && plain[delimiterIndex] === 0) delimiterIndex--;
+  if (delimiterIndex < 0 || plain[delimiterIndex] !== 2) throw new DecryptError(true);
+
+  const data = plain.subarray(0, delimiterIndex);
+  if (data.length > maxPlainBytes) throw new PlaintextTooLargeError();
+  return data;
 }
 
 /**
@@ -159,23 +161,21 @@ export function decryptWebPush(
   stored: StoredJmapKeys,
   maxPlainBytes: number,
 ): Buffer {
-  if (!isValidStoredJmapKeys(stored)) throw new DecryptError();
+  if (!isValidStoredJmapKeys(stored)) throw new DecryptError(false);
   return decryptAes128Gcm(
     body,
     (senderPublic) => {
       if (senderPublic.length !== P256_PUBLIC_KEY_BYTES || senderPublic[0] !== 0x04) {
-        throw new DecryptError();
+        throw new DecryptError(false);
       }
       try {
-        const ecdh = createECDH('prime256v1');
-        ecdh.setPrivateKey(Buffer.from(stored.d, 'base64url'));
-        const receiverPublic = ecdh.getPublicKey();
+        const { ecdh, pub } = cachedKeyMaterial(stored);
         const sharedSecret = ecdh.computeSecret(senderPublic);
         const auth = Buffer.from(stored.auth, 'base64url');
-        const info = Buffer.concat([WEBPUSH_INFO_PREFIX, receiverPublic, senderPublic]);
+        const info = Buffer.concat([WEBPUSH_INFO_PREFIX, pub, senderPublic]);
         return Buffer.from(hkdfSync('sha256', sharedSecret, auth, info, 32));
       } catch {
-        throw new DecryptError();
+        throw new DecryptError(true);
       }
     },
     maxPlainBytes,

@@ -122,23 +122,33 @@ describe('RFC 8291 and RFC 8188 test vectors', () => {
     assert.equal(plain.toString('utf8'), 'I am the walrus');
   });
 
-  it('decrypts the RFC 8188 Section 3.2 multi-record test vector', () => {
-    const ikm = Buffer.from('BO3ZVPxUlnLORbVGMpbT1Q', 'base64url');
+  it('refuses multi-record bodies such as RFC 8188 Section 3.2 before running any crypto', () => {
     const wire = Buffer.from(
       'uNCkWiNYzKTnBN9ji3-qWAAAABkCYTHOG8chz_gnvgOqdGYovxyjuqRyJFjEDyoF' +
       '1Fvkj6hQPdPHI51OEUKEpgz3SsLWIqS_uA',
       'base64url',
     );
-    let seenKeyId = '';
-    const plain = decryptAes128Gcm(wire, (keyId) => {
-      seenKeyId = keyId.toString('utf8');
-      return ikm;
-    }, 64 * 1024);
-    assert.equal(seenKeyId, 'a1');
-    assert.equal(plain.toString('utf8'), 'I am the walrus');
+    let cryptoCalled = false;
+    assert.throws(
+      () => decryptAes128Gcm(wire, () => {
+        cryptoCalled = true;
+        return Buffer.from('BO3ZVPxUlnLORbVGMpbT1Q', 'base64url');
+      }, 64 * 1024),
+      (err: unknown) => err instanceof DecryptError && err.afterCrypto === false,
+    );
+    assert.equal(cryptoCalled, false, 'multi-record body must fail before key derivation');
+
+    // A 64 KB body split into 18-byte records is refused before ECDH.
+    const stored = generateJmapKeys();
+    const pub = publicJmapKeys(stored);
+    const split = encryptWebPush(Buffer.alloc(200, 0x20), pub, { recordSize: 18 });
+    assert.throws(
+      () => decryptWebPush(split, stored, 64 * 1024),
+      (err: unknown) => err instanceof DecryptError && err.afterCrypto === false,
+    );
   });
 
-  it('round-trips with web-push encryption and multi-record zero-padded bodies', () => {
+  it('round-trips with web-push encryption and single-record zero-padded bodies', () => {
     const stored = generateJmapKeys();
     const pub = publicJmapKeys(stored);
     const payload = JSON.stringify(emailPush('acct-1', ['m1', 'm2', 'm3']));
@@ -150,8 +160,8 @@ describe('RFC 8291 and RFC 8188 test vectors', () => {
     );
     assert.equal(decryptWebPush(viaLib.body as Buffer, stored, 64 * 1024).toString('utf8'), payload);
 
-    const multi = encryptWebPush(Buffer.from(payload, 'utf8'), pub, { recordSize: 32, padZeroBytes: 7 });
-    assert.equal(decryptWebPush(multi, stored, 64 * 1024).toString('utf8'), payload);
+    const padded = encryptWebPush(Buffer.from(payload, 'utf8'), pub, { recordSize: 4096, padZeroBytes: 17 });
+    assert.equal(decryptWebPush(padded, stored, 64 * 1024).toString('utf8'), payload);
   });
 
   it('rejects wrong keys, truncated, repeated, badly padded and oversized plaintext', () => {
@@ -277,11 +287,11 @@ describe('encrypted JMAP pushes on /api/push/jmap/:id', () => {
     assert.equal(regAgain.status, 200);
     assert.deepEqual(regAgain.body.jmapKeys, jmapKeys);
 
-    // Encrypted StateChange (multi-record + padding) and EmailPush both forward to the device.
+    // Encrypted StateChange (single record with zero-padding) and EmailPush both forward to the device.
     const encState = encryptWebPush(
       Buffer.from(JSON.stringify(stateChange({ u1: { EmailDelivery: 's42' } })), 'utf8'),
       jmapKeys,
-      { recordSize: 48, padZeroBytes: 9 },
+      { recordSize: 4096, padZeroBytes: 9 },
     );
     assert.equal((await postEncrypted(relay.base, `/api/push/jmap/${id}?k=${pushKey}`, encState)).status, 200);
 
@@ -358,6 +368,53 @@ describe('encrypted JMAP pushes on /api/push/jmap/:id', () => {
     const logs = relay.logs();
     assert.ok(!logs.includes(secretMarker), 'decrypted content appeared in logs');
     assert.ok(!logs.includes(jmapKeys.auth), 'auth secret appeared in logs');
+  });
+
+  it('rate-limits failed encrypted pushes per subscription and checks holds before decrypting', async () => {
+    const own = await startRelay({ env: { PUSH_SUBSCRIPTION_BURST: '3', PUSH_SUBSCRIPTION_REFILL_MS: '60000' } });
+    try {
+      const id = newId();
+      const device = makeDevice();
+      const reg = await postJson(own.base, '/api/push/register/unifiedpush', {
+        subscriptionId: id,
+        endpoint: service.url('/enc-limit'),
+        keys: device.keys,
+      });
+      const jmapKeys = reg.body.jmapKeys as PublicJmapKeys;
+      // Valid aes128gcm encrypting non-JSON spaces (decrypts, then fails JSON parse).
+      const spaces = encryptWebPush(Buffer.alloc(256, 0x20), jmapKeys, { recordSize: 4096 });
+      const wrongKey = encryptWebPush(Buffer.from('{}', 'utf8'), publicJmapKeys(generateJmapKeys()), { recordSize: 4096 });
+
+      // First 3 attempts spend the burst and answer 400.
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, spaces)).status, 400);
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, wrongKey)).status, 400);
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id}`, spaces)).status, 400);
+
+      // 4th attempt is held with 429 before decrypting.
+      const held = await fetch(`${own.base}/api/push/jmap/${id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream', 'content-encoding': 'aes128gcm' },
+        body: new Uint8Array(spaces),
+      });
+      assert.equal(held.status, 429);
+      assert.ok(Number(held.headers.get('retry-after')) >= 1);
+
+      // A subscription already held from plain pushes also answers 429 on an encrypted push before decrypting.
+      const id2 = newId();
+      const reg2 = await postJson(own.base, '/api/push/register/unifiedpush', {
+        subscriptionId: id2,
+        endpoint: service.url('/enc-limit-plain'),
+        keys: device.keys,
+      });
+      const keys2 = reg2.body.jmapKeys as PublicJmapKeys;
+      for (let i = 0; i < 3; i++) {
+        assert.equal((await postJson(own.base, `/api/push/jmap/${id2}`, stateChange({ a: { EmailDelivery: `s${i}` } }))).status, 200);
+      }
+      const encGood = encryptWebPush(Buffer.from(JSON.stringify(stateChange({ a: { EmailDelivery: 's9' } })), 'utf8'), keys2);
+      assert.equal((await postEncrypted(own.base, `/api/push/jmap/${id2}`, encGood)).status, 429);
+    } finally {
+      await own.stop();
+    }
   });
 
   it('upgrades a store from before jmapKeys cleanly and keeps records readable on downgrade', async () => {

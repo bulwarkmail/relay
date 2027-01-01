@@ -272,8 +272,8 @@ class ForwardPolicy {
   // was registered from (null where the relay can't tell).
   private hostThrottles = new Map<string, { devices: Map<string, string | null>; windowStart: number; until: number; holdMs: number }>();
 
-  /** Whether this push should stay here for now. Takes a token of each budget when it goes out. */
-  hold(id: string, record: SubscriptionRecord, now = Date.now()): Hold | null {
+  /** Whether this push should stay here for now. Takes no tokens. */
+  check(id: string, record: SubscriptionRecord, now = Date.now()): Hold | null {
     const device = deviceOf(record);
     const backoff = this.backoffs.get(device);
     if (backoff) {
@@ -293,9 +293,21 @@ class ForwardPolicy {
     if (forId !== null) return { reason: 'rate-limit', retryAfterSeconds: forId };
     const forEndpoint = this.endpointBuckets.wait(device, now);
     if (forEndpoint !== null) return { reason: 'endpoint-rate-limit', retryAfterSeconds: forEndpoint };
-    this.buckets.take(id, now);
-    this.endpointBuckets.take(device, now);
     return null;
+  }
+
+  /** Whether this push should stay here for now. Takes a token of each budget when it goes out. */
+  hold(id: string, record: SubscriptionRecord, now = Date.now()): Hold | null {
+    const held = this.check(id, record, now);
+    if (held) return held;
+    this.buckets.take(id, now);
+    this.endpointBuckets.take(deviceOf(record), now);
+    return null;
+  }
+
+  /** Spends one token of the subscription's budget when an encrypted push fails after crypto. */
+  noteDecryptFailure(id: string, now = Date.now()): void {
+    this.buckets.take(id, now);
   }
 
   /**
