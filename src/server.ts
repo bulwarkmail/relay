@@ -5,6 +5,8 @@ import {
   JMAP_KEYS_JSON_BYTES,
   PlaintextTooLargeError,
   decryptWebPush,
+  generateJmapKeys,
+  isValidStoredJmapKeys,
   publicJmapKeys,
   type PublicJmapKeys,
 } from './jmap-crypto.js';
@@ -201,21 +203,37 @@ let addressFullLoggedAt = 0;
 /** Stores a registration, or answers 507 when there is no room for it. Returns the public JMAP keys when stored, or null. */
 async function store(req: http.IncomingMessage, res: http.ServerResponse, id: string, record: SubscriptionRecord): Promise<PublicJmapKeys | null> {
   // Every field has a limit of its own, which keeps a registration under this;
-  // account for the JMAP decryption keys store.put attaches.
+  // account for the JMAP decryption keys attached below.
   const extra = record.jmapKeys ? 0 : JMAP_KEYS_JSON_BYTES;
   if (recordBytes(record) + extra > MAX_REGISTRATION_BYTES) {
     sendJson(res, 400, { error: 'Registration too large' });
     return null;
   }
+  const existing = await subscriptionStore.get(id);
+  if (existing) {
+    if (!mayUse(existing, record.secretHash ?? null)) {
+      sendJson(res, 403, { error: NOT_OWNER });
+      return null;
+    }
+    if (existing.secretHash === undefined && record.secretHash !== undefined) {
+      sendJson(res, 409, { error: NO_SECRET_FOR_ID });
+      return null;
+    }
+  }
+  const candidateKeys = existing && isValidStoredJmapKeys(existing.jmapKeys)
+    ? existing.jmapKeys
+    : generateJmapKeys();
   const limit = countEnv('PUSH_MAX_SUBSCRIPTIONS', DEFAULT_MAX_SUBSCRIPTIONS);
   const perAddress = countEnv('PUSH_MAX_SUBSCRIPTIONS_PER_ADDRESS', DEFAULT_MAX_SUBSCRIPTIONS_PER_ADDRESS);
-  const result = await subscriptionStore.put(id, record, { limit, address: clientKey(req), perAddress });
+  const result = await subscriptionStore.put(id, { ...record, jmapKeys: candidateKeys }, { limit, address: clientKey(req), perAddress });
   if (result.stored) {
     if (result.evicted) {
       subscriptionsUnregistered.inc({ reason: 'evicted', transport: result.evicted.record.kind });
       forwardPolicy.remove(result.evicted.id);
     }
-    return publicJmapKeys(result.record.jmapKeys!);
+    // Re-read inside memory so a concurrent first registration returns the winning key.
+    const saved = await subscriptionStore.get(id);
+    return publicJmapKeys(saved && isValidStoredJmapKeys(saved.jmapKeys) ? saved.jmapKeys : candidateKeys);
   }
   if (result.reason === 'not-owner') {
     sendJson(res, 403, { error: NOT_OWNER });

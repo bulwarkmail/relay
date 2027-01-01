@@ -37,11 +37,27 @@ const largestCode = '"'.repeat(512);
 describe('the largest record the relay takes', () => {
   it('stays under the bound with every field and the verification code at their limits', () => {
     const fcm: SubscriptionRecord = { kind: 'fcm', fcmToken: 'f'.repeat(2048), verificationCode: null, createdAt: now, lastPushAt: now, lastRegisteredAt: now, codeCollectedAt: now, accountLabel: '€'.repeat(120), secretHash, pushKeyHash, jmapKeys };
-    for (const record of [largestUnifiedPush(), fcm]) {
+    const web: SubscriptionRecord = {
+      kind: 'web',
+      webPush: {
+        endpoint: `https://push.example.org/${'0'.repeat(8)}/${'x'.repeat(2048 - 34)}`,
+        keys: { p256dh: `B${'A'.repeat(86)}=`, auth: `${'a'.repeat(22)}==` },
+      },
+      verificationCode: null,
+      createdAt: now,
+      lastPushAt: now,
+      lastRegisteredAt: now,
+      codeCollectedAt: now,
+      accountLabel: '€'.repeat(120),
+      secretHash,
+      pushKeyHash,
+      jmapKeys,
+    };
+    for (const record of [largestUnifiedPush(), web, fcm]) {
       assert.ok(recordBytes(record) <= MAX_REGISTRATION_BYTES, `${record.kind}: ${recordBytes(record)} bytes`);
       assert.ok(recordBytes({ ...record, verificationCode: largestCode }) <= MAX_RECORD_BYTES, `${record.kind} with a code`);
     }
-    // The heap a full store needs is measured with UnifiedPush records; no other kind is larger.
+    // The heap a full store needs is measured with UnifiedPush records; no other kind is larger than web.
     assert.ok(
       recordBytes({ ...fcm, verificationCode: largestCode }) <= recordBytes({ ...largestUnifiedPush(), verificationCode: largestCode }),
       `the largest FCM record takes ${recordBytes({ ...fcm, verificationCode: largestCode })} bytes`,
