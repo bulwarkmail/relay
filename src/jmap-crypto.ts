@@ -6,7 +6,7 @@
 import { createDecipheriv, createECDH, hkdfSync, randomBytes, type ECDH } from 'node:crypto';
 
 // Stored per registration: only the private scalar and auth secret go to disk;
-// the public half is derived once and cached in memory with the record.
+// recently used ECDH key objects and public halves are kept in a bounded cache.
 export interface StoredJmapKeys {
   // Base64url (no padding) of the 32-byte P-256 private scalar.
   d: string;
@@ -40,31 +40,43 @@ const MIN_FINAL_RECORD_BYTES = 17;
 const GCM_TAG_BYTES = 16;
 const P256_PUBLIC_KEY_BYTES = 65;
 
+// Order n of NIST P-256 (prime256v1); a valid private scalar satisfies 1 <= d < n.
+const P256_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+// Cap on cached native OpenSSL ECDH objects (~2.8 KB each outside V8's heap, so
+// 50,000 stored records stay around ~6 MB instead of ~144 MB; rebuilding one costs ~0.08 ms).
+const MAX_CACHED_KEYS = 2048;
+
 interface CachedKeyMaterial {
   ecdh: ECDH;
   pub: Buffer;
 }
 
-const keyCache = new WeakMap<StoredJmapKeys, CachedKeyMaterial | null>();
+const keyCache = new Map<string, CachedKeyMaterial>();
+
+function cacheKeyMaterial(d: string, material: CachedKeyMaterial): void {
+  keyCache.delete(d);
+  keyCache.set(d, material);
+  if (keyCache.size > MAX_CACHED_KEYS) {
+    keyCache.delete(keyCache.keys().next().value!);
+  }
+}
 
 function tryKeyMaterial(stored: StoredJmapKeys): CachedKeyMaterial | null {
-  const hit = keyCache.get(stored);
-  if (hit !== undefined) return hit;
-  const rawD = Buffer.from(stored.d, 'base64url');
-  const rawAuth = Buffer.from(stored.auth, 'base64url');
-  if (rawD.length !== 32 || rawAuth.length !== 16) {
-    keyCache.set(stored, null);
-    return null;
+  const hit = keyCache.get(stored.d);
+  if (hit) {
+    keyCache.delete(stored.d);
+    keyCache.set(stored.d, hit);
+    return hit;
   }
+  if (!isValidStoredJmapKeys(stored)) return null;
   try {
     const ecdh = createECDH('prime256v1');
-    ecdh.setPrivateKey(rawD);
+    ecdh.setPrivateKey(Buffer.from(stored.d, 'base64url'));
     const pub = ecdh.getPublicKey();
     const material = { ecdh, pub };
-    keyCache.set(stored, material);
+    cacheKeyMaterial(stored.d, material);
     return material;
   } catch {
-    keyCache.set(stored, null);
     return null;
   }
 }
@@ -96,7 +108,7 @@ export function generateJmapKeys(): StoredJmapKeys {
     d: d.toString('base64url'),
     auth: randomBytes(16).toString('base64url'),
   };
-  keyCache.set(stored, { ecdh, pub: ecdh.getPublicKey() });
+  cacheKeyMaterial(stored.d, { ecdh, pub: ecdh.getPublicKey() });
   return stored;
 }
 
@@ -107,7 +119,11 @@ export function isValidStoredJmapKeys(value: unknown): value is StoredJmapKeys {
   if (typeof d !== 'string' || !BASE64URL_32.test(d) || typeof auth !== 'string' || !BASE64URL_16.test(auth)) {
     return false;
   }
-  return tryKeyMaterial(value as StoredJmapKeys) !== null;
+  const rawD = Buffer.from(d, 'base64url');
+  const rawAuth = Buffer.from(auth, 'base64url');
+  if (rawD.length !== 32 || rawAuth.length !== 16) return false;
+  const scalar = BigInt(`0x${rawD.toString('hex')}`);
+  return scalar >= 1n && scalar < P256_ORDER;
 }
 
 /** Derive the public half (`p256dh` + `auth`) to hand to the client. */
