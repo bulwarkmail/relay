@@ -45,17 +45,28 @@ interface CachedKeyMaterial {
   pub: Buffer;
 }
 
-const keyCache = new WeakMap<StoredJmapKeys, CachedKeyMaterial>();
+const keyCache = new WeakMap<StoredJmapKeys, CachedKeyMaterial | null>();
 
-function cachedKeyMaterial(stored: StoredJmapKeys): CachedKeyMaterial {
+function tryKeyMaterial(stored: StoredJmapKeys): CachedKeyMaterial | null {
   const hit = keyCache.get(stored);
-  if (hit) return hit;
-  const ecdh = createECDH('prime256v1');
-  ecdh.setPrivateKey(Buffer.from(stored.d, 'base64url'));
-  const pub = ecdh.getPublicKey();
-  const material = { ecdh, pub };
-  keyCache.set(stored, material);
-  return material;
+  if (hit !== undefined) return hit;
+  const rawD = Buffer.from(stored.d, 'base64url');
+  const rawAuth = Buffer.from(stored.auth, 'base64url');
+  if (rawD.length !== 32 || rawAuth.length !== 16) {
+    keyCache.set(stored, null);
+    return null;
+  }
+  try {
+    const ecdh = createECDH('prime256v1');
+    ecdh.setPrivateKey(rawD);
+    const pub = ecdh.getPublicKey();
+    const material = { ecdh, pub };
+    keyCache.set(stored, material);
+    return material;
+  } catch {
+    keyCache.set(stored, null);
+    return null;
+  }
 }
 
 export class DecryptError extends Error {
@@ -89,17 +100,22 @@ export function generateJmapKeys(): StoredJmapKeys {
   return stored;
 }
 
-/** Check whether a stored value holds a well-formed P-256 scalar and 16-byte auth secret. */
+/** Check whether a stored value holds a usable P-256 private scalar and 16-byte auth secret. */
 export function isValidStoredJmapKeys(value: unknown): value is StoredJmapKeys {
   if (!value || typeof value !== 'object') return false;
   const { d, auth } = value as { d?: unknown; auth?: unknown };
-  return typeof d === 'string' && BASE64URL_32.test(d) && typeof auth === 'string' && BASE64URL_16.test(auth);
+  if (typeof d !== 'string' || !BASE64URL_32.test(d) || typeof auth !== 'string' || !BASE64URL_16.test(auth)) {
+    return false;
+  }
+  return tryKeyMaterial(value as StoredJmapKeys) !== null;
 }
 
 /** Derive the public half (`p256dh` + `auth`) to hand to the client. */
 export function publicJmapKeys(stored: StoredJmapKeys): PublicJmapKeys {
+  const material = tryKeyMaterial(stored);
+  if (!material) throw new DecryptError(false);
   return {
-    p256dh: cachedKeyMaterial(stored).pub.toString('base64url'),
+    p256dh: material.pub.toString('base64url'),
     auth: stored.auth,
   };
 }
@@ -161,7 +177,8 @@ export function decryptWebPush(
   stored: StoredJmapKeys,
   maxPlainBytes: number,
 ): Buffer {
-  if (!isValidStoredJmapKeys(stored)) throw new DecryptError(false);
+  const material = isValidStoredJmapKeys(stored) ? tryKeyMaterial(stored) : null;
+  if (!material) throw new DecryptError(false);
   return decryptAes128Gcm(
     body,
     (senderPublic) => {
@@ -169,10 +186,9 @@ export function decryptWebPush(
         throw new DecryptError(false);
       }
       try {
-        const { ecdh, pub } = cachedKeyMaterial(stored);
-        const sharedSecret = ecdh.computeSecret(senderPublic);
+        const sharedSecret = material.ecdh.computeSecret(senderPublic);
         const auth = Buffer.from(stored.auth, 'base64url');
-        const info = Buffer.concat([WEBPUSH_INFO_PREFIX, pub, senderPublic]);
+        const info = Buffer.concat([WEBPUSH_INFO_PREFIX, material.pub, senderPublic]);
         return Buffer.from(hkdfSync('sha256', sharedSecret, auth, info, 32));
       } catch {
         throw new DecryptError(true);

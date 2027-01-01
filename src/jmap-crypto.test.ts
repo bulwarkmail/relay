@@ -11,6 +11,7 @@ import {
   decryptAes128Gcm,
   decryptWebPush,
   generateJmapKeys,
+  isValidStoredJmapKeys,
   publicJmapKeys,
   type PublicJmapKeys,
 } from './jmap-crypto.js';
@@ -485,6 +486,72 @@ describe('encrypted JMAP pushes on /api/push/jmap/:id', () => {
       assert.equal(storedRecords(dataDir)[id].endpoint, service.url('/upgrade-up'));
     } finally {
       if (!r.exited()) await r.stop();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('treats an invalid stored key (zero, too large, broken) as absent: 400 on encrypted push and fresh key on re-register', async () => {
+    const auth = crypto.randomBytes(16).toString('base64url');
+    const p256Order = Buffer.from('ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551', 'hex').toString('base64url');
+    const brokenCases: Array<[string, unknown]> = [
+      ['zero scalar', { d: Buffer.alloc(32, 0).toString('base64url'), auth }],
+      ['scalar equal to group order', { d: p256Order, auth }],
+      ['all-0xff scalar', { d: Buffer.alloc(32, 0xff).toString('base64url'), auth }],
+      ['truncated scalar', { d: 'short', auth }],
+      ['non-object', 'not-a-key'],
+    ];
+
+    for (const [label, badKey] of brokenCases) {
+      assert.equal(isValidStoredJmapKeys(badKey), false, `expected invalid: ${label}`);
+    }
+
+    const device = makeDevice();
+    const now = Date.now();
+    const seeded: Record<string, any> = {};
+    const ids = brokenCases.map(([label, badKey], idx) => {
+      const id = newId();
+      seeded[id] = {
+        kind: 'up',
+        endpoint: service.url(`/broken-key-${idx}`),
+        keys: device.keys,
+        verificationCode: null,
+        createdAt: now,
+        lastPushAt: null,
+        lastRegisteredAt: now,
+        jmapKeys: badKey,
+      };
+      return { id, label, idx };
+    });
+
+    const dataDir = seedStore(seeded);
+    const r = await startRelay({ dataDir });
+    try {
+      const dummyEnc = encryptWebPush(Buffer.from('{}', 'utf8'), publicJmapKeys(generateJmapKeys()));
+      for (const { id, label, idx } of ids) {
+        // Encrypted push gets 400 (never 500) before re-registration.
+        const badRes = await postEncrypted(r.base, `/api/push/jmap/${id}`, dummyEnc);
+        assert.equal(badRes.status, 400, `${label}: expected 400, got ${badRes.status}`);
+        assert.deepEqual(badRes.body, { error: 'Invalid JMAP push body' });
+
+        // Re-registration generates a new valid key pair and replaces the broken one.
+        const reg = await postJson(r.base, '/api/push/register/unifiedpush', {
+          subscriptionId: id,
+          endpoint: service.url(`/broken-key-${idx}`),
+          keys: device.keys,
+        });
+        assert.equal(reg.status, 200, `${label}: re-register got ${reg.status}`);
+        const freshKeys = reg.body.jmapKeys as PublicJmapKeys;
+        assert.equal(Buffer.from(freshKeys.p256dh, 'base64url').length, 65);
+        assert.equal(Buffer.from(freshKeys.auth, 'base64url').length, 16);
+
+        // Subsequent encrypted push works with the fresh key.
+        const enc = encryptWebPush(Buffer.from(JSON.stringify(stateChange({ a: { EmailDelivery: `ok-${idx}` } })), 'utf8'), freshKeys);
+        const okRes = await postEncrypted(r.base, `/api/push/jmap/${id}`, enc);
+        assert.equal(okRes.status, 200, `${label}: push after heal got ${okRes.status}`);
+        assert.equal(service.to(`/broken-key-${idx}`).length, 1);
+      }
+    } finally {
+      await r.stop();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });

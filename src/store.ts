@@ -661,7 +661,14 @@ class SubscriptionStore {
         : isValidStoredJmapKeys(record.jmapKeys)
           ? record.jmapKeys
           : undefined;
-      const withKeys: SubscriptionRecord = jmapKeys ? { ...record, jmapKeys } : record;
+      let withKeys: SubscriptionRecord = record;
+      if (jmapKeys) {
+        withKeys = { ...record, jmapKeys };
+      } else if (record.jmapKeys !== undefined) {
+        const copy = { ...record };
+        delete copy.jmapKeys;
+        withKeys = copy;
+      }
       const next: SubscriptionRecord = current
         ? {
             ...withKeys,

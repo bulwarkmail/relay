@@ -646,7 +646,7 @@ async function handleJmap(
   if (encoding !== '' && encoding !== 'identity' && !encrypted) {
     return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
-  if (encrypted && !record.jmapKeys) {
+  if (encrypted && !isValidStoredJmapKeys(record.jmapKeys)) {
     return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
   if (encrypted) {
@@ -666,7 +666,7 @@ async function handleJmap(
 
   let plainBody = rawBody;
   if (encrypted) {
-    if (!record.jmapKeys) {
+    if (!isValidStoredJmapKeys(record.jmapKeys)) {
       return sendJson(res, 400, { error: 'Invalid JMAP push body' });
     }
     const preHold = forwardPolicy.check(id, record);
