@@ -643,7 +643,7 @@ async function handleJmap(
   const rawEncoding = req.headers['content-encoding'];
   const encoding = typeof rawEncoding === 'string' ? rawEncoding.trim().toLowerCase() : '';
   const encrypted = encoding === 'aes128gcm';
-  if (encoding !== '' && !encrypted) {
+  if (encoding !== '' && encoding !== 'identity' && !encrypted) {
     return sendJson(res, 400, { error: 'Invalid JMAP push body' });
   }
   if (encrypted && !record.jmapKeys) {

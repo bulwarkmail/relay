@@ -301,17 +301,36 @@ describe('encrypted JMAP pushes on /api/push/jmap/:id', () => {
     );
     assert.equal((await postEncrypted(relay.base, `/api/push/jmap/${id}?k=${pushKey}`, encEmail)).status, 200);
 
-    // Plain JSON still works on the same registration.
+    // Plain JSON still works on the same registration (both unencoded and Content-Encoding: identity).
     assert.equal(
       (await postJson(relay.base, `/api/push/jmap/${id}?k=${pushKey}`, stateChange({ u1: { EmailDelivery: 's43' } }))).status,
       200,
     );
+    assert.equal(
+      (await postEncrypted(
+        relay.base,
+        `/api/push/jmap/${id}?k=${pushKey}`,
+        Buffer.from(JSON.stringify(stateChange({ u1: { EmailDelivery: 's44' } })), 'utf8'),
+        'identity',
+      )).status,
+      200,
+    );
+    assert.equal(
+      (await postEncrypted(
+        relay.base,
+        `/api/push/jmap/${id}?k=${pushKey}`,
+        Buffer.from(JSON.stringify(pushVerification('id-code-1')), 'utf8'),
+        'IDENTITY',
+      )).status,
+      200,
+    );
 
     const sent = service.to('/enc-web');
-    assert.equal(sent.length, 3);
+    assert.equal(sent.length, 4);
     assert.deepEqual(JSON.parse(device.decrypt(sent[0].body)).changed, { u1: { EmailDelivery: 's42' } });
     assert.deepEqual(JSON.parse(device.decrypt(sent[1].body)).emailIds, ['M100']);
     assert.deepEqual(JSON.parse(device.decrypt(sent[2].body)).changed, { u1: { EmailDelivery: 's43' } });
+    assert.deepEqual(JSON.parse(device.decrypt(sent[3].body)).changed, { u1: { EmailDelivery: 's44' } });
 
     // Deleting frees the id; registering again generates a fresh key pair.
     const del = await fetch(`${relay.base}/api/push/register/${id}`, {
