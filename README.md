@@ -64,7 +64,9 @@ A client can bind its record to a secret instead:
   one. A registration answers `{ "ok": true, "jmapKeys": { "p256dh": "...", "auth": "..." } }`
   (with `"owned": true` when it brought a secret), handing out the public half of
   the relay's RFC 8291 decryption key pair for mail servers that require encrypted
-  push subscriptions (RFC 8620). An older relay ignores the `secret` field and answers
+  push subscriptions (RFC 8620). Encryption hides the content on its way to the
+  relay, but doesn't prove who sent it, since the relay still accepts plain pushes
+  for the same id. An older relay ignores the `secret` field and answers
   `{ "ok": true }`, which tells a client its record there has no secret and that the
   relay cannot decrypt `aes128gcm` pushes. A browser should then not send the
   `Authorization` header to that relay, since an older relay's CORS answer doesn't
