@@ -148,7 +148,12 @@ export class TokenBuckets {
   constructor(
     private readonly burst: () => number,
     private readonly refillMs: () => number,
+    private readonly maxEntries = Infinity,
   ) {}
+
+  get size(): number {
+    return this.buckets.size;
+  }
 
   /** The seconds until there is a token, or null when there is one now. Takes none. */
   wait(key: string, now = Date.now()): number | null {
@@ -167,12 +172,18 @@ export class TokenBuckets {
     const bucket = this.buckets.get(key);
     const elapsed = bucket ? Math.max(0, now - bucket.updatedAt) : 0;
     const tokens = bucket ? Math.min(burst, bucket.tokens + elapsed / refillMs) : burst;
-    if (tokens < 1) {
-      this.buckets.set(key, { tokens, updatedAt: now });
-      return Math.max(1, Math.ceil(((1 - tokens) * refillMs) / 1000));
+    const next = tokens < 1
+      ? { tokens, updatedAt: now }
+      : { tokens: tokens - 1, updatedAt: now };
+    this.buckets.delete(key);
+    this.buckets.set(key, next);
+    if (this.buckets.size > this.maxEntries) {
+      this.prune(now);
+      while (this.buckets.size > this.maxEntries) {
+        this.buckets.delete(this.buckets.keys().next().value!);
+      }
     }
-    this.buckets.set(key, { tokens: tokens - 1, updatedAt: now });
-    return null;
+    return tokens < 1 ? Math.max(1, Math.ceil(((1 - tokens) * refillMs) / 1000)) : null;
   }
 
   /** Drops the buckets that are full again. Budgets in use stay as they are. */
@@ -199,6 +210,21 @@ const registrations = new TokenBuckets(
 );
 setInterval(() => registrations.prune(), 60_000).unref();
 
+// Upper bound on tracked (sender address, subscription) failure buckets so a
+// flood of distinct pairs cannot grow memory without limit.
+const MAX_DECRYPT_FAILURE_BUCKETS = 10_000;
+
+// Failed encrypted JMAP pushes (after crypto), counted per (sender address,
+// subscription) so an outsider cannot stall another subscription's real pushes
+// and one broken subscriber at a shared mail server cannot block other users
+// behind the same address.
+const decryptFailures = new TokenBuckets(
+  () => positiveEnv('PUSH_DECRYPT_FAIL_BURST', 30),
+  () => positiveEnv('PUSH_DECRYPT_FAIL_REFILL_MS', 2000),
+  MAX_DECRYPT_FAILURE_BUCKETS,
+);
+setInterval(() => decryptFailures.prune(), 60_000).unref();
+
 let warnedShared = false;
 
 /** Spends one registration of the caller's address. Null when it may go ahead, otherwise the seconds to wait. */
@@ -212,4 +238,21 @@ export function takeRegistration(req: http.IncomingMessage): number | null {
     return null;
   }
   return registrations.take(key);
+}
+
+function decryptFailureKey(req: http.IncomingMessage, subscriptionId: string): string | null {
+  const key = clientKey(req);
+  return key === null ? null : `${key}\0${subscriptionId}`;
+}
+
+/** Seconds this sender must wait before another encrypted push to this subscription may decrypt, or null. */
+export function decryptFailureWait(req: http.IncomingMessage, subscriptionId: string): number | null {
+  const key = decryptFailureKey(req, subscriptionId);
+  return key === null ? null : decryptFailures.wait(key);
+}
+
+/** Spends one token of the (sender address, subscription) decrypt-failure budget. */
+export function noteDecryptFailure(req: http.IncomingMessage, subscriptionId: string): void {
+  const key = decryptFailureKey(req, subscriptionId);
+  if (key !== null) decryptFailures.take(key);
 }

@@ -16,6 +16,7 @@ const now = Date.now();
 // of a secret and of its push key.
 const secretHash = 'h'.repeat(43);
 const pushKeyHash = 'p'.repeat(43);
+const jmapKeys = { d: 'd'.repeat(43), auth: 'a'.repeat(22) };
 const largestUnifiedPush = (i = 0): SubscriptionRecord => ({
   kind: 'up',
   endpoint: `https://push.example.org/${String(i).padStart(8, '0')}/${'x'.repeat(2048 - 34)}`,
@@ -28,18 +29,35 @@ const largestUnifiedPush = (i = 0): SubscriptionRecord => ({
   accountLabel: '€'.repeat(120),
   secretHash,
   pushKeyHash,
+  jmapKeys,
 });
 // A verification code at its limit, of the character JSON writes as two.
 const largestCode = '"'.repeat(512);
 
 describe('the largest record the relay takes', () => {
   it('stays under the bound with every field and the verification code at their limits', () => {
-    const fcm: SubscriptionRecord = { kind: 'fcm', fcmToken: 'f'.repeat(2048), verificationCode: null, createdAt: now, lastPushAt: now, lastRegisteredAt: now, codeCollectedAt: now, accountLabel: '€'.repeat(120), secretHash, pushKeyHash };
-    for (const record of [largestUnifiedPush(), fcm]) {
+    const fcm: SubscriptionRecord = { kind: 'fcm', fcmToken: 'f'.repeat(2048), verificationCode: null, createdAt: now, lastPushAt: now, lastRegisteredAt: now, codeCollectedAt: now, accountLabel: '€'.repeat(120), secretHash, pushKeyHash, jmapKeys };
+    const web: SubscriptionRecord = {
+      kind: 'web',
+      webPush: {
+        endpoint: `https://push.example.org/${'0'.repeat(8)}/${'x'.repeat(2048 - 34)}`,
+        keys: { p256dh: `B${'A'.repeat(86)}=`, auth: `${'a'.repeat(22)}==` },
+      },
+      verificationCode: null,
+      createdAt: now,
+      lastPushAt: now,
+      lastRegisteredAt: now,
+      codeCollectedAt: now,
+      accountLabel: '€'.repeat(120),
+      secretHash,
+      pushKeyHash,
+      jmapKeys,
+    };
+    for (const record of [largestUnifiedPush(), web, fcm]) {
       assert.ok(recordBytes(record) <= MAX_REGISTRATION_BYTES, `${record.kind}: ${recordBytes(record)} bytes`);
       assert.ok(recordBytes({ ...record, verificationCode: largestCode }) <= MAX_RECORD_BYTES, `${record.kind} with a code`);
     }
-    // The heap a full store needs is measured with UnifiedPush records; no other kind is larger.
+    // The heap a full store needs is measured with UnifiedPush records; no other kind is larger than web.
     assert.ok(
       recordBytes({ ...fcm, verificationCode: largestCode }) <= recordBytes({ ...largestUnifiedPush(), verificationCode: largestCode }),
       `the largest FCM record takes ${recordBytes({ ...fcm, verificationCode: largestCode })} bytes`,

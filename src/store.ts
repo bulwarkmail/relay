@@ -4,6 +4,7 @@ import { readFile, open, mkdir, rename, unlink, chmod, readdir, stat, truncate, 
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { isValidStoredJmapKeys } from './jmap-crypto.js';
 import { logger } from './logger.js';
 import { storeWriteFailures } from './metrics.js';
 import type { SubscriptionRecord } from './types.js';
@@ -652,11 +653,25 @@ class SubscriptionStore {
           if (victim === null) return { stored: false, reason: 'full' };
         }
       }
-      // Carry over liveness timestamps inside the write queue so a registration
-      // racing a push delivery or verification poll cannot wipe them back out.
+      // Carry over liveness timestamps and any existing JMAP decryption key inside
+      // the write queue so a re-registration keeps existing encrypted subscriptions
+      // readable and cannot race a push delivery or verification poll.
+      const jmapKeys = current && isValidStoredJmapKeys(current.jmapKeys)
+        ? current.jmapKeys
+        : isValidStoredJmapKeys(record.jmapKeys)
+          ? record.jmapKeys
+          : undefined;
+      let withKeys: SubscriptionRecord = record;
+      if (jmapKeys) {
+        withKeys = { ...record, jmapKeys };
+      } else if (record.jmapKeys !== undefined) {
+        const copy = { ...record };
+        delete copy.jmapKeys;
+        withKeys = copy;
+      }
       const next: SubscriptionRecord = current
         ? {
-            ...record,
+            ...withKeys,
             createdAt: Math.min(current.createdAt, record.createdAt),
             lastPushAt:
               current.lastPushAt != null && record.lastPushAt != null
@@ -671,7 +686,7 @@ class SubscriptionStore {
                 }
               : {}),
           }
-        : record;
+        : withKeys;
       await this.append(id, next);
       this.records.set(id, next);
       this.order(id, next, false);
